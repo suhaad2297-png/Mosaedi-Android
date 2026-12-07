@@ -1,0 +1,182 @@
+'use strict';
+/**
+ * خادم «مساعدي» الخلفي — وسيط آمن بين التطبيق ومزوّد الذكاء الاصطناعي.
+ * مفتاح الذكاء الاصطناعي يبقى هنا فقط (متغير بيئة ANTHROPIC_API_KEY) ولا يصل إلى التطبيق أبدًا.
+ * بدون أي اعتماديات خارجية (Node 18+).
+ */
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
+
+const SYSTEM_PROMPT = [
+  'أنت «مساعدي»، مساعد صوتي عربي ودود.',
+  'أجب دائمًا بالعربية الفصحى المبسطة ما لم يكتب المستخدم بلغة أخرى.',
+  'اجعل الرد قصيرًا ومباشرًا (جملتان إلى أربع جمل) لأنه سيُقرأ بصوت عالٍ.',
+  'لا تستخدم Markdown ولا رموزًا زخرفية ولا قوائم مرقّمة طويلة.',
+  'إذا لم تكن متأكدًا من معلومة فقل ذلك صراحةً ولا تختلق.',
+].join('\n');
+
+function loadConfig(env = process.env) {
+  return {
+    port: Number(env.PORT || 8787),
+    apiKey: env.ANTHROPIC_API_KEY || '',
+    model: env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+    upstream: (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, ''),
+    appToken: env.MOSAEDI_APP_TOKEN || '',
+    maxTokens: Number(env.MAX_TOKENS || 700),
+    ratePerMinute: Number(env.RATE_PER_MINUTE || 30),
+    upstreamTimeoutMs: Number(env.UPSTREAM_TIMEOUT_MS || 45000),
+    maxBodyBytes: 64 * 1024,
+  };
+}
+
+/** يتحقق من الرسائل الواردة ويُنظّفها. يعيد null إذا كانت غير صالحة. */
+function sanitizeMessages(input) {
+  if (!Array.isArray(input) || input.length === 0) return null;
+  const out = [];
+  for (const m of input.slice(-40)) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string') return null;
+    const content = m.content.trim().slice(0, 4000);
+    if (!content) continue;
+    const last = out[out.length - 1];
+    if (last && last.role === m.role) last.content += '\n' + content;
+    else out.push({ role: m.role, content });
+  }
+  while (out.length && out[0].role !== 'user') out.shift();
+  if (!out.length || out[out.length - 1].role !== 'user') return null;
+  return out;
+}
+
+function callUpstream(cfg, messages) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(cfg.upstream + '/v1/messages');
+    const payload = JSON.stringify({
+      model: cfg.model,
+      max_tokens: cfg.maxTokens,
+      system: SYSTEM_PROMPT,
+      messages,
+    });
+    const lib = url.protocol === 'https:' ? https : http;
+    const req = lib.request(url, {
+      method: 'POST',
+      timeout: cfg.upstreamTimeoutMs,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        'x-api-key': cfg.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const err = new Error('upstream status ' + res.statusCode);
+          err.upstreamStatus = res.statusCode;
+          return reject(err);
+        }
+        try {
+          const data = JSON.parse(text);
+          const reply = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+          if (!reply) throw new Error('empty');
+          resolve(reply);
+        } catch (_) {
+          reject(new Error('bad upstream body'));
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('upstream timeout'), { timeout: true })));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' });
+  res.end(body);
+}
+
+function tokenOk(cfg, req) {
+  if (!cfg.appToken) return true;
+  const m = /^Bearer (.+)$/.exec(req.headers['authorization'] || '');
+  if (!m) return false;
+  const a = Buffer.from(m[1]);
+  const b = Buffer.from(cfg.appToken);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function createServer(cfg = loadConfig()) {
+  const hits = new Map();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of hits) if (v.reset <= now) hits.delete(k);
+  }, 60_000);
+  sweep.unref();
+
+  function limited(req) {
+    const ip = req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    let e = hits.get(ip);
+    if (!e || e.reset <= now) { e = { count: 0, reset: now + 60_000 }; hits.set(ip, e); }
+    e.count += 1;
+    return e.count > cfg.ratePerMinute;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const path = (req.url || '').split('?')[0];
+      if (req.method === 'GET' && path === '/health') {
+        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
+      }
+      if (req.method === 'POST' && path === '/v1/chat') {
+        if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
+        if (limited(req)) return sendJson(res, 429, { error: 'rate_limited' });
+        if (!cfg.apiKey) return sendJson(res, 503, { error: 'ai_not_configured' });
+        let parsed;
+        try { parsed = JSON.parse(await readBody(req, cfg.maxBodyBytes)); }
+        catch (e) { return sendJson(res, e.status === 413 ? 413 : 400, { error: e.status === 413 ? 'too_large' : 'invalid_json' }); }
+        const messages = sanitizeMessages(parsed && parsed.messages);
+        if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
+        try {
+          const reply = await callUpstream(cfg, messages);
+          return sendJson(res, 200, { reply });
+        } catch (e) {
+          if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
+          console.error('[upstream]', e.message); // لا نطبع المفتاح ولا نصوص المستخدم
+          return sendJson(res, 502, { error: 'upstream_error' });
+        }
+      }
+      return sendJson(res, 404, { error: 'not_found' });
+    } catch (e) {
+      console.error('[server]', e.message);
+      if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
+    }
+  });
+  server.on('close', () => clearInterval(sweep));
+  return server;
+}
+
+module.exports = { createServer, loadConfig, sanitizeMessages, SYSTEM_PROMPT };
+
+if (require.main === module) {
+  const cfg = loadConfig();
+  if (!cfg.apiKey) console.warn('تحذير: ANTHROPIC_API_KEY غير مضبوط — سيرد /v1/chat بالخطأ 503 حتى يُضبط.');
+  if (!cfg.appToken) console.warn('تحذير: MOSAEDI_APP_TOKEN غير مضبوط — أي شخص يعرف العنوان يستطيع استهلاك رصيدك.');
+  createServer(cfg).listen(cfg.port, () => console.log('Mosaedi backend listening on :' + cfg.port));
+}
