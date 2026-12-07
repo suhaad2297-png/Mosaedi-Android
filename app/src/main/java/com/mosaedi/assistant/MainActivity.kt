@@ -1,227 +1,416 @@
 package com.mosaedi.assistant
 
 import android.Manifest
-import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.provider.Settings
 import android.os.Bundle
-import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.floatingactionbutton.FloatingActionButton
+import com.google.android.material.snackbar.Snackbar
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
-class MainActivity : Activity(), TextToSpeech.OnInitListener {
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var tts: TextToSpeech? = null
-    private lateinit var status: TextView
-    private lateinit var heardText: TextView
-    private lateinit var listenButton: Button
-    private var listening = false
+class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsController.Listener {
+
+    private lateinit var prefs: Prefs
+    private lateinit var db: ChatDb
+    private lateinit var adapter: MessageAdapter
+    private lateinit var voice: VoiceController
+    private lateinit var tts: TtsController
+
+    private lateinit var root: View
+    private lateinit var statusBar: View
+    private lateinit var statusText: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var emptyView: TextView
+    private lateinit var messages: RecyclerView
+    private lateinit var input: EditText
+    private lateinit var micButton: FloatingActionButton
+    private lateinit var sendButton: ImageButton
+
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile private var conversationId = -1L
+    private var state = AssistantState.IDLE
+    private var requestSeq = 0
+    private var lastWasVoice = false
+
+    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            beginListening()
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            // رُفض نهائيًا ("لا تسأل مجددًا"): الحل الوحيد فتح إعدادات التطبيق
+            showError(getString(R.string.err_permission_settings), actionLabel = getString(R.string.open_settings)) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            }
+        } else {
+            showError(getString(R.string.err_permission))
+        }
+    }
+
+    // احتياطي: إذا لم تتوفر خدمة SpeechRecognizer نستخدم نافذة التعرف على الكلام الجاهزة في النظام
+    private val speechFallback = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val text = if (result.resultCode == RESULT_OK) {
+            result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        } else null
+        if (!text.isNullOrBlank()) submit(text, fromVoice = true) else setState(AssistantState.IDLE)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        tts = TextToSpeech(this, this)
-        buildInterface()
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            status.text = "التعرّف على الكلام غير متاح على هذا الجهاز"
-            listenButton.isEnabled = false
-        }
-    }
+        setContentView(R.layout.activity_main)
+        prefs = Prefs(this)
+        db = ChatDb(this)
+        voice = VoiceController(this, this)
+        tts = TtsController(this, this)
 
-    private fun buildInterface() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(28, 36, 28, 28)
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-        }
-        val title = TextView(this).apply {
-            text = "مساعدي"
-            textSize = 34f
-            gravity = Gravity.CENTER
-            contentDescription = "مساعدي"
-        }
-        status = TextView(this).apply {
-            text = "جاهز. اضغط زر الاستماع وتحدث."
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setPadding(8, 28, 8, 20)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        listenButton = Button(this).apply {
-            text = "ابدأ الاستماع"
-            textSize = 22f
-            minHeight = 76
-            setOnClickListener {
-                if (listening) stopListening() else checkPermissionAndListen()
+        root = findViewById(R.id.root)
+        statusBar = findViewById(R.id.statusBar)
+        statusText = findViewById(R.id.statusText)
+        progress = findViewById(R.id.progress)
+        emptyView = findViewById(R.id.emptyView)
+        messages = findViewById(R.id.messages)
+        input = findViewById(R.id.input)
+        micButton = findViewById(R.id.micButton)
+        sendButton = findViewById(R.id.sendButton)
+
+        val toolbar = findViewById<MaterialToolbar>(R.id.toolbar)
+        toolbar.inflateMenu(R.menu.main_menu)
+        toolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.action_new -> { newConversation(); true }
+                R.id.action_history -> { startActivity(Intent(this, HistoryActivity::class.java)); true }
+                R.id.action_settings -> { startActivity(Intent(this, SettingsActivity::class.java)); true }
+                else -> false
             }
         }
-        heardText = TextView(this).apply {
-            text = "سيظهر الكلام الذي أسمعه هنا."
-            textSize = 21f
-            gravity = Gravity.CENTER
-            setPadding(8, 28, 8, 20)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+
+        adapter = MessageAdapter(
+            onAssistantClick = { m -> speakAgain(m.content) },
+            onLongClick = { m -> copyToClipboard(m.content) }
+        )
+        messages.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
+        messages.adapter = adapter
+
+        micButton.setOnClickListener {
+            if (state == AssistantState.LISTENING) voice.finish() else requestListening()
         }
-        val speakButton = Button(this).apply {
-            text = "اقرأ الحالة"
-            textSize = 20f
-            minHeight = 68
-            setOnClickListener { say(status.text.toString()) }
+        sendButton.setOnClickListener {
+            val text = input.text?.toString().orEmpty()
+            if (text.isNotBlank()) submit(text, fromVoice = false)
         }
-        root.addView(title, matchWrap())
-        root.addView(status, matchWrap())
-        root.addView(listenButton, matchWrap())
-        root.addView(heardText, matchWrap())
-        root.addView(speakButton, matchWrap())
-        val scroll = ScrollView(this).apply { addView(root) }
-        setContentView(scroll)
+
+        conversationId = prefs.currentConversationId
+        loadConversation()
+        setState(AssistantState.IDLE)
     }
 
-    private fun matchWrap() = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
-    ).apply { bottomMargin = 18 }
-
-    private fun checkPermissionAndListen() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
-        } else {
-            startListening()
+    override fun onResume() {
+        super.onResume()
+        if (prefs.currentConversationId != conversationId) {
+            conversationId = prefs.currentConversationId
+            loadConversation()
         }
+        updateEmptyView()
     }
 
-    private fun startListening() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            status.text = "خدمة التعرف على الكلام غير متاحة"
-            return
+    override fun onStop() {
+        if (state == AssistantState.LISTENING) {
+            voice.cancel()
+            setState(AssistantState.IDLE)
         }
-        try {
-            speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).also { recognizer ->
-                recognizer.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) { status.text = "أستمع إليك الآن" }
-                    override fun onBeginningOfSpeech() { status.text = "بدأتُ سماع صوتك" }
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() { status.text = "انتهى الكلام، جارٍ المعالجة" }
-                    override fun onError(error: Int) {
-                        listening = false
-                        listenButton.text = "ابدأ الاستماع"
-                        val reason = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "مشكلة في تسجيل الصوت"
-                            SpeechRecognizer.ERROR_CLIENT -> "خدمة التعرف أوقفت الطلب"
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "إذن الميكروفون غير ممنوح"
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "تعذر الاتصال بخدمة التعرف. تحقق من الإنترنت."
-                            SpeechRecognizer.ERROR_NO_MATCH -> "لم أفهم الكلام. اقترب من الهاتف وحاول مجددًا."
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "خدمة التعرف مشغولة. انتظر قليلًا."
-                            SpeechRecognizer.ERROR_SERVER -> "خدمة التعرف لا تستجيب حاليًا"
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "لم أسمع كلامًا. اضغط الاستماع ثم تحدث."
-                            else -> "حدث خطأ في خدمة التعرف"
-                        }
-                        status.text = "$reason (رمز $error)"
-                        Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
-                    }
-                    override fun onResults(results: Bundle?) {
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val phrase = matches?.firstOrNull().orEmpty()
-                        heardText.text = if (phrase.isBlank()) "لم ألتقط كلامًا واضحًا." else "سمعت: $phrase"
-                        status.text = "انتهى الاستماع"
-                        listening = false
-                        listenButton.text = "ابدأ الاستماع"
-                        if (phrase.isNotBlank()) handlePhrase(phrase)
-                    }
-                    override fun onPartialResults(partialResults: Bundle?) {}
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-            }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar")
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            }
-            listening = true
-            listenButton.text = "إيقاف"
-            status.text = "أفتح خدمة التعرف على الكلام… تحدث بعد سماع النغمة."
-            speechRecognizer?.startListening(intent)
-        } catch (e: Exception) {
-            listening = false
-            listenButton.text = "ابدأ الاستماع"
-            status.text = "حدث خطأ أثناء بدء الاستماع: ${e.localizedMessage ?: "غير معروف"}"
-        }
-    }
-
-    private fun stopListening() {
-        speechRecognizer?.cancel()
-        listening = false
-        listenButton.text = "ابدأ الاستماع"
-        status.text = "تم إيقاف الاستماع"
-    }
-
-    private fun handlePhrase(phrase: String) {
-        val normalized = phrase.lowercase(Locale.ROOT)
-        when {
-            normalized.contains("الوقت") || normalized.contains("الساعة") -> {
-                val now = java.text.SimpleDateFormat("hh:mm a", Locale.getDefault()).format(java.util.Date())
-                say("الوقت الآن $now")
-            }
-            normalized.contains("التاريخ") || normalized.contains("اليوم") -> {
-                val today = java.text.SimpleDateFormat("EEEE، d MMMM yyyy", Locale("ar")).format(java.util.Date())
-                say("اليوم $today")
-            }
-            normalized.contains("البطارية") -> {
-                val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                val level = battery?.getIntExtra("level", -1) ?: -1
-                say(if (level >= 0) "نسبة البطارية $level بالمئة" else "لم أتمكن من معرفة نسبة البطارية")
-            }
-            normalized.contains("مرحبا") || normalized.contains("السلام") -> say("أهلًا بك، أنا مساعدي. كيف أساعدك؟")
-            else -> say("سمعتك تقول: $phrase. ما زلت في النسخة الأولية، ولم أضف تنفيذ هذا الأمر بعد.")
-        }
-    }
-
-    private fun say(message: String) {
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "mosaedi_reply")
-    }
-
-    override fun onInit(statusCode: Int) {
-        if (statusCode == TextToSpeech.SUCCESS) {
-            val result = tts?.setLanguage(Locale("ar"))
-            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                status.text = "محرك الصوت لا يدعم العربية. يمكنك تثبيت بيانات صوت عربية."
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_AUDIO) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startListening()
-            } else {
-                status.text = "يلزم السماح بالميكروفون لاستخدام الاستماع الصوتي."
-                Toast.makeText(this, "لم يتم منح إذن الميكروفون", Toast.LENGTH_LONG).show()
-            }
-        }
+        tts.stop()
+        if (state == AssistantState.SPEAKING) setState(AssistantState.IDLE)
+        super.onStop()
     }
 
     override fun onDestroy() {
-        speechRecognizer?.destroy()
-        tts?.stop()
-        tts?.shutdown()
+        voice.destroy()
+        tts.shutdown()
+        executor.shutdown()
         super.onDestroy()
     }
 
-    companion object { private const val REQUEST_AUDIO = 101 }
+    // ───────────── المحادثات ─────────────
+
+    private fun loadConversation() {
+        val id = conversationId
+        executor.execute {
+            val list = if (db.conversationExists(id)) db.messages(id) else emptyList()
+            postUi {
+                if (id != conversationId) return@postUi
+                adapter.submit(list)
+                updateEmptyView()
+                if (list.isNotEmpty()) messages.scrollToPosition(list.size - 1)
+            }
+        }
+    }
+
+    private fun newConversation() {
+        requestSeq++
+        voice.cancel()
+        tts.stop()
+        conversationId = -1L
+        prefs.currentConversationId = -1L
+        adapter.submit(emptyList())
+        updateEmptyView()
+        setState(AssistantState.IDLE)
+    }
+
+    private fun updateEmptyView() {
+        val noMessages = adapter.itemCount == 0
+        emptyView.visibility = if (noMessages) View.VISIBLE else View.GONE
+        emptyView.setText(
+            if (AiClient.normalizeBaseUrl(prefs.backendUrl) == null) R.string.empty_chat_not_configured else R.string.empty_chat
+        )
+    }
+
+    // ───────────── الإرسال والرد ─────────────
+
+    private fun submit(text: String, fromVoice: Boolean) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        tts.stop()
+        voice.cancel()
+        lastWasVoice = fromVoice
+        input.text = null
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+
+        executor.execute {
+            val convId = ensureConversation(clean)
+            val userMsg = db.addMessage(convId, ChatMessage.ROLE_USER, clean)
+            postUi { appendMessage(userMsg) }
+
+            val kind = LocalCommands.match(clean)
+            if (kind != null) {
+                val reply = localReply(kind)
+                val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = true)
+                postUi { if (seq == requestSeq) deliverReply(m) }
+            } else {
+                askAi(convId, seq)
+            }
+        }
+    }
+
+    /** يعمل على الخيط الخلفي. */
+    private fun askAi(convId: Long, seq: Int) {
+        try {
+            if (AiClient.normalizeBaseUrl(prefs.backendUrl) == null) {
+                throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
+            }
+            if (!Net.isOnline(this)) throw AiException(AiException.Kind.NO_INTERNET, "offline")
+            val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
+            val reply = AiClient.chat(prefs.backendUrl, prefs.appToken, history)
+            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = false)
+            postUi { if (seq == requestSeq) deliverReply(m) }
+        } catch (e: AiException) {
+            postUi { if (seq == requestSeq) onAiFailure(e.kind) }
+        } catch (e: Exception) {
+            postUi { if (seq == requestSeq) onAiFailure(AiException.Kind.BAD_RESPONSE) }
+        }
+    }
+
+    private fun ensureConversation(firstText: String): Long {
+        val current = conversationId
+        if (db.conversationExists(current)) return current
+        val id = db.createConversation(firstText.take(TITLE_LENGTH))
+        conversationId = id
+        prefs.currentConversationId = id
+        return id
+    }
+
+    private fun retryLast() {
+        val convId = conversationId
+        if (convId <= 0) return
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+        executor.execute { askAi(convId, seq) }
+    }
+
+    private fun onAiFailure(kind: AiException.Kind) {
+        val message = UiText.aiError(this, kind)
+        if (kind == AiException.Kind.NOT_CONFIGURED || kind == AiException.Kind.UNAUTHORIZED) {
+            showError(message, getString(R.string.open_settings)) { startActivity(Intent(this, SettingsActivity::class.java)) }
+        } else {
+            showError(message, getString(R.string.retry)) { retryLast() }
+        }
+    }
+
+    private fun deliverReply(m: ChatMessage) {
+        appendMessage(m)
+        if (prefs.speakReplies) {
+            setState(AssistantState.SPEAKING)
+            tts.speak(m.content, prefs.speechRate, prefs.pitch)
+        } else {
+            setState(AssistantState.IDLE)
+            maybeAutoListen()
+        }
+    }
+
+    private fun appendMessage(m: ChatMessage) {
+        val pos = adapter.add(m)
+        updateEmptyView()
+        messages.scrollToPosition(pos)
+    }
+
+    private fun speakAgain(text: String) {
+        voice.cancel()
+        tts.speak(text, prefs.speechRate, prefs.pitch)
+    }
+
+    private fun maybeAutoListen() {
+        if (prefs.autoListen && lastWasVoice) requestListening()
+    }
+
+    // ───────────── الأوامر المحلية ─────────────
+
+    private fun localReply(kind: LocalCommands.Kind): String = when (kind) {
+        LocalCommands.Kind.TIME -> getString(
+            R.string.local_time, SimpleDateFormat("hh:mm a", Locale("ar")).format(Date())
+        )
+        LocalCommands.Kind.DATE -> getString(
+            R.string.local_date, SimpleDateFormat("EEEE، d MMMM yyyy", Locale("ar")).format(Date())
+        )
+        LocalCommands.Kind.BATTERY -> {
+            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) getString(R.string.local_battery, level * 100 / scale)
+            else getString(R.string.local_battery_unknown)
+        }
+        LocalCommands.Kind.GREETING -> getString(R.string.local_greeting)
+    }
+
+    // ───────────── الميكروفون ─────────────
+
+    private fun requestListening() {
+        tts.stop()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            beginListening()
+        }
+    }
+
+    private fun beginListening() {
+        if (voice.isAvailable()) {
+            voice.start()
+            setState(AssistantState.LISTENING)
+            return
+        }
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
+            }
+            setState(AssistantState.LISTENING)
+            speechFallback.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            showError(getString(R.string.err_speech_unavailable))
+        }
+    }
+
+    override fun onListening() { setState(AssistantState.LISTENING) }
+
+    override fun onPartial(text: String) {
+        statusText.text = getString(R.string.state_listening_partial, text)
+    }
+
+    override fun onResult(text: String) { submit(text, fromVoice = true) }
+
+    override fun onError(kind: VoiceController.ErrorKind, code: Int) {
+        if (kind == VoiceController.ErrorKind.PERMISSION) {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        val soft = kind == VoiceController.ErrorKind.NO_MATCH || kind == VoiceController.ErrorKind.SPEECH_TIMEOUT
+        showError(UiText.speechError(this, kind, code), if (soft) getString(R.string.mic_start) else null) {
+            requestListening()
+        }
+    }
+
+    // ───────────── النطق ─────────────
+
+    override fun onInitResult(ready: Boolean, arabicAvailable: Boolean) {
+        if (!ready) showError(getString(R.string.tts_init_failed))
+        else if (!arabicAvailable) showError(getString(R.string.tts_no_arabic))
+    }
+
+    override fun onSpeakStart() {
+        if (state != AssistantState.LISTENING && state != AssistantState.THINKING) setState(AssistantState.SPEAKING)
+    }
+
+    override fun onSpeakDone() {
+        if (state == AssistantState.SPEAKING) {
+            setState(AssistantState.IDLE)
+            maybeAutoListen()
+        }
+    }
+
+    // ───────────── الحالة والواجهة ─────────────
+
+    private fun showError(message: String, actionLabel: String? = null, action: (() -> Unit)? = null) {
+        setState(AssistantState.ERROR)
+        statusText.text = message
+        val bar = Snackbar.make(root, message, Snackbar.LENGTH_LONG)
+        if (actionLabel != null && action != null) bar.setAction(actionLabel) { action() }
+        bar.show()
+    }
+
+    private fun setState(newState: AssistantState) {
+        state = newState
+        val (textRes, colorRes) = when (newState) {
+            AssistantState.IDLE -> R.string.state_idle to R.color.status_idle_bg
+            AssistantState.LISTENING -> R.string.state_listening to R.color.status_listening_bg
+            AssistantState.THINKING -> R.string.state_thinking to R.color.status_thinking_bg
+            AssistantState.SPEAKING -> R.string.state_speaking to R.color.status_speaking_bg
+            AssistantState.ERROR -> R.string.state_error to R.color.status_error_bg
+        }
+        if (newState != AssistantState.ERROR) statusText.setText(textRes)
+        statusBar.background.mutate().setTint(ContextCompat.getColor(this, colorRes))
+        progress.visibility = if (newState == AssistantState.THINKING) View.VISIBLE else View.GONE
+
+        val listening = newState == AssistantState.LISTENING
+        micButton.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
+        micButton.contentDescription = getString(if (listening) R.string.mic_stop else R.string.mic_start)
+        micButton.isEnabled = newState != AssistantState.THINKING
+    }
+
+    private fun copyToClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("mosaedi", text))
+        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun postUi(block: () -> Unit) {
+        runOnUiThread { if (!isFinishing && !isDestroyed) block() }
+    }
+
+    private companion object {
+        const val HISTORY_LIMIT = 20
+        const val TITLE_LENGTH = 40
+    }
 }
