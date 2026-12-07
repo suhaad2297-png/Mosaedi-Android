@@ -54,7 +54,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             textSize = 20f
             gravity = Gravity.CENTER
             setPadding(8, 28, 8, 20)
-            liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         listenButton = Button(this).apply {
             text = "ابدأ الاستماع"
@@ -69,7 +69,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             textSize = 21f
             gravity = Gravity.CENTER
             setPadding(8, 28, 8, 20)
-            liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         val speakButton = Button(this).apply {
             text = "اقرأ الحالة"
