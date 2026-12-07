@@ -1,7 +1,8 @@
 'use strict';
 /**
  * خادم «مساعدي» الخلفي — وسيط آمن بين التطبيق ومزوّد الذكاء الاصطناعي.
- * مفتاح الذكاء الاصطناعي يبقى هنا فقط (متغير بيئة ANTHROPIC_API_KEY) ولا يصل إلى التطبيق أبدًا.
+ * المفاتيح تبقى هنا فقط (متغيرات بيئة) ولا تصل إلى التطبيق أبدًا.
+ * المزوّد: GROQ_API_KEY ← Groq (مجاني)، ثم GEMINI_API_KEY ← Gemini، وإلا Anthropic.
  * بدون أي اعتماديات خارجية (Node 18+).
  */
 const http = require('node:http');
@@ -17,11 +18,30 @@ const SYSTEM_PROMPT = [
 ].join('\n');
 
 function loadConfig(env = process.env) {
+  const groqKey = env.GROQ_API_KEY || '';
+  const geminiKey = env.GEMINI_API_KEY || '';
+  const provider = groqKey ? 'groq' : (geminiKey ? 'gemini' : 'anthropic');
+  const byProvider = {
+    groq: {
+      apiKey: groqKey,
+      model: env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      upstream: (env.GROQ_BASE_URL || 'https://api.groq.com/openai').replace(/\/+$/, ''),
+    },
+    gemini: {
+      apiKey: geminiKey,
+      model: env.GEMINI_MODEL || 'gemini-2.5-flash',
+      upstream: (env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
+    },
+    anthropic: {
+      apiKey: env.ANTHROPIC_API_KEY || '',
+      model: env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+      upstream: (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, ''),
+    },
+  };
   return {
     port: Number(env.PORT || 8787),
-    apiKey: env.ANTHROPIC_API_KEY || '',
-    model: env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
-    upstream: (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, ''),
+    provider,
+    ...byProvider[provider],
     appToken: env.MOSAEDI_APP_TOKEN || '',
     maxTokens: Number(env.MAX_TOKENS || 700),
     ratePerMinute: Number(env.RATE_PER_MINUTE || 30),
@@ -47,42 +67,93 @@ function sanitizeMessages(input) {
   return out;
 }
 
-function callUpstream(cfg, messages) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(cfg.upstream + '/v1/messages');
+/** يبني الطلب حسب المزوّد. */
+function buildRequest(cfg, messages) {
+  if (cfg.provider === 'groq') {
+    const url = new URL(cfg.upstream + '/v1/chat/completions');
     const payload = JSON.stringify({
       model: cfg.model,
-      max_tokens: cfg.maxTokens,
-      system: SYSTEM_PROMPT,
-      messages,
+      // نماذج الاستدلال تستهلك جزءًا من الحد في التفكير، فنرفع الحد ونقلل جهد التفكير
+      max_completion_tokens: cfg.maxTokens * 3,
+      reasoning_effort: 'low',
+      messages: [{ role: 'system', content: SYSTEM_PROMPT }].concat(messages),
     });
+    return { url, payload, headers: { authorization: 'Bearer ' + cfg.apiKey } };
+  }
+  if (cfg.provider === 'gemini') {
+    const url = new URL(cfg.upstream + '/v1beta/models/' + encodeURIComponent(cfg.model) + ':generateContent');
+    const payload = JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: messages.map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      generationConfig: {
+        maxOutputTokens: cfg.maxTokens,
+        thinkingConfig: { thinkingBudget: 0 },
+      },
+    });
+    return {
+      url,
+      payload,
+      headers: { 'x-goog-api-key': cfg.apiKey },
+    };
+  }
+  const url = new URL(cfg.upstream + '/v1/messages');
+  const payload = JSON.stringify({
+    model: cfg.model,
+    max_tokens: cfg.maxTokens,
+    system: SYSTEM_PROMPT,
+    messages,
+  });
+  return {
+    url,
+    payload,
+    headers: { 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
+  };
+}
+
+/** يستخرج نص الرد حسب المزوّد. */
+function extractReply(cfg, data) {
+  if (cfg.provider === 'groq') {
+    const msg = data.choices && data.choices[0] && data.choices[0].message;
+    return ((msg && msg.content) || '').trim();
+  }
+  if (cfg.provider === 'gemini') {
+    const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+    return parts.map((p) => p.text || '').join('').trim();
+  }
+  return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+}
+
+function callUpstream(cfg, messages) {
+  return new Promise((resolve, reject) => {
+    const { url, payload, headers } = buildRequest(cfg, messages);
     const lib = url.protocol === 'https:' ? https : http;
     const req = lib.request(url, {
       method: 'POST',
       timeout: cfg.upstreamTimeoutMs,
-      headers: {
+      headers: Object.assign({
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(payload),
-        'x-api-key': cfg.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
+      }, headers),
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err = new Error('upstream status ' + res.statusCode);
+          const err = new Error('upstream status ' + res.statusCode + ' (' + cfg.provider + ')');
           err.upstreamStatus = res.statusCode;
           return reject(err);
         }
         try {
           const data = JSON.parse(text);
-          const reply = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+          const reply = extractReply(cfg, data);
           if (!reply) throw new Error('empty');
           resolve(reply);
         } catch (_) {
-          reject(new Error('bad upstream body'));
+          reject(new Error('bad upstream body (' + cfg.provider + ')'));
         }
       });
     });
@@ -142,7 +213,7 @@ function createServer(cfg = loadConfig()) {
     try {
       const path = (req.url || '').split('?')[0];
       if (req.method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
+        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), provider: cfg.provider, model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
       }
       if (req.method === 'POST' && path === '/v1/chat') {
         if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
@@ -176,7 +247,7 @@ module.exports = { createServer, loadConfig, sanitizeMessages, SYSTEM_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
-  if (!cfg.apiKey) console.warn('تحذير: ANTHROPIC_API_KEY غير مضبوط — سيرد /v1/chat بالخطأ 503 حتى يُضبط.');
+  if (!cfg.apiKey) console.warn('تحذير: لا يوجد GROQ_API_KEY ولا GEMINI_API_KEY ولا ANTHROPIC_API_KEY — سيرد /v1/chat بالخطأ 503 حتى يُضبط أحدها.');
   if (!cfg.appToken) console.warn('تحذير: MOSAEDI_APP_TOKEN غير مضبوط — أي شخص يعرف العنوان يستطيع استهلاك رصيدك.');
-  createServer(cfg).listen(cfg.port, () => console.log('Mosaedi backend listening on :' + cfg.port));
+  createServer(cfg).listen(cfg.port, () => console.log('Mosaedi backend (' + cfg.provider + ') listening on :' + cfg.port));
 }
