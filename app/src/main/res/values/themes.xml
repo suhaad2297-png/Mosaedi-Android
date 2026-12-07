@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Mosaedi" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/mosaedi_primary</item>
+        <item name="colorOnPrimary">@color/white</item>
+        <item name="colorPrimaryContainer">@color/status_idle_bg</item>
+        <item name="android:windowBackground">@color/mosaedi_background</item>
+        <item name="android:statusBarColor">@color/mosaedi_primary_dark</item>
+        <item name="android:textColorPrimary">@color/mosaedi_text</item>
+        <item name="android:textColorSecondary">@color/mosaedi_text_secondary</item>
+    </style>
+</resources>

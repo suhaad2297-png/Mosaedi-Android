@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">مساعدي</string>
+
+    <!-- القوائم والعناوين -->
+    <string name="menu_new_chat">محادثة جديدة</string>
+    <string name="menu_history">سجل المحادثات</string>
+    <string name="menu_settings">الإعدادات</string>
+    <string name="menu_delete_all">حذف الكل</string>
+    <string name="title_history">سجل المحادثات</string>
+    <string name="title_settings">الإعدادات</string>
+    <string name="back">رجوع</string>
+
+    <!-- الواجهة الرئيسية -->
+    <string name="input_hint">اكتب رسالتك هنا…</string>
+    <string name="send">إرسال</string>
+    <string name="mic_start">ابدأ الاستماع</string>
+    <string name="mic_stop">إنهاء الاستماع</string>
+    <string name="empty_chat">اضغط على الميكروفون وتحدث، أو اكتب رسالتك.</string>
+    <string name="empty_chat_not_configured">لتفعيل الذكاء الاصطناعي افتح الإعدادات وأدخل عنوان الخادم الآمن. الأوامر المحلية (الوقت، التاريخ، البطارية) تعمل بدونه.</string>
+    <string name="caption_ai">الذكاء الاصطناعي</string>
+    <string name="caption_local">أمر محلي</string>
+    <string name="caption_user">أنت</string>
+    <string name="copied">تم نسخ النص</string>
+
+    <!-- حالات المساعد -->
+    <string name="state_idle">جاهز. اضغط الميكروفون أو اكتب.</string>
+    <string name="state_listening">أستمع إليك… تحدث الآن</string>
+    <string name="state_listening_partial">أسمعك: %1$s</string>
+    <string name="state_thinking">أفكّر…</string>
+    <string name="state_speaking">أتحدث…</string>
+    <string name="state_error">حدث خطأ</string>
+    <string name="retry">إعادة المحاولة</string>
+    <string name="open_settings">الإعدادات</string>
+
+    <!-- أخطاء الميكروفون والتعرف على الكلام -->
+    <string name="err_permission">إذن الميكروفون غير ممنوح. اسمح به لاستخدام الاستماع الصوتي.</string>
+    <string name="err_permission_settings">إذن الميكروفون مرفوض. فعّله من إعدادات التطبيق.</string>
+    <string name="err_no_match">لم أفهم الكلام. اقترب من الهاتف وحاول مجددًا.</string>
+    <string name="err_speech_timeout">لم أسمع كلامًا. اضغط الميكروفون ثم تحدث.</string>
+    <string name="err_speech_network">تعذر الاتصال بخدمة التعرف على الكلام. تحقق من الإنترنت.</string>
+    <string name="err_busy">خدمة التعرف مشغولة. انتظر قليلًا ثم حاول.</string>
+    <string name="err_audio">مشكلة في تسجيل الصوت. تأكد أن تطبيقًا آخر لا يستخدم الميكروفون.</string>
+    <string name="err_language">اللغة العربية غير متاحة في خدمة التعرف على الكلام. حدّث خدمات الصوت من Google.</string>
+    <string name="err_speech_server">خدمة التعرف على الكلام لا تستجيب حاليًا.</string>
+    <string name="err_speech_other">حدث خطأ في التعرف على الكلام (رمز %1$d).</string>
+    <string name="err_speech_unavailable">لا توجد خدمة تعرف على الكلام على هذا الجهاز. ثبّت «خدمات الكلام من Google» أو اكتب رسالتك.</string>
+
+    <!-- أخطاء الذكاء الاصطناعي والشبكة -->
+    <string name="err_ai_not_configured">لم يُضبط عنوان الخادم. افتح الإعدادات وأدخل عنوان الخادم الآمن.</string>
+    <string name="err_no_internet">لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.</string>
+    <string name="err_timeout">انتهت مهلة الاتصال بالخادم. أعد المحاولة.</string>
+    <string name="err_unauthorized">رفض الخادم الطلب. تحقق من رمز الوصول في الإعدادات.</string>
+    <string name="err_rate_limited">طلبات كثيرة خلال وقت قصير. انتظر دقيقة ثم أعد المحاولة.</string>
+    <string name="err_ai_unavailable">الخادم يعمل لكن الذكاء الاصطناعي غير مُهيّأ عليه (مفتاح المزوّد غير مضبوط).</string>
+    <string name="err_server">الخادم أو مزوّد الذكاء الاصطناعي لا يستجيب حاليًا. حاول لاحقًا.</string>
+    <string name="err_bad_response">وصل رد غير مفهوم من الخادم.</string>
+
+    <!-- الصوت -->
+    <string name="tts_no_arabic">محرك النطق لا يدعم العربية. ثبّت بيانات صوت عربي من إعدادات الجهاز.</string>
+    <string name="tts_init_failed">تعذر تشغيل محرك تحويل النص إلى كلام.</string>
+
+    <!-- السجل -->
+    <string name="history_empty">لا توجد محادثات محفوظة بعد.</string>
+    <string name="delete_conversation">حذف المحادثة</string>
+    <string name="delete_conversation_confirm">حذف هذه المحادثة نهائيًا؟</string>
+    <string name="delete_all_confirm">حذف جميع المحادثات نهائيًا؟</string>
+    <string name="delete">حذف</string>
+    <string name="cancel">إلغاء</string>
+    <string name="new_conversation_title">محادثة جديدة</string>
+
+    <!-- الإعدادات -->
+    <string name="settings_section_ai">الذكاء الاصطناعي (خادم آمن)</string>
+    <string name="settings_backend_url">عنوان الخادم</string>
+    <string name="settings_backend_url_hint">https://example.com</string>
+    <string name="settings_app_token">رمز الوصول إلى الخادم (اختياري)</string>
+    <string name="settings_ai_note">مفتاح الذكاء الاصطناعي يُحفظ على الخادم فقط ولا يوجد داخل التطبيق.</string>
+    <string name="settings_test_ai">اختبار الاتصال بالذكاء الاصطناعي</string>
+    <string name="settings_testing">جارٍ الاختبار…</string>
+    <string name="test_ai_ok">الذكاء الاصطناعي يعمل ✓ (النموذج: %1$s) — الرد: %2$s</string>
+    <string name="test_ai_not_configured">الخادم يعمل لكن مفتاح الذكاء الاصطناعي غير مضبوط عليه.</string>
+    <string name="settings_section_voice">الصوت</string>
+    <string name="settings_speak_replies">قراءة الردود بصوت عالٍ</string>
+    <string name="settings_auto_listen">استمع تلقائيًا بعد انتهاء الرد الصوتي</string>
+    <string name="settings_rate">سرعة النطق</string>
+    <string name="settings_pitch">درجة الصوت</string>
+    <string name="settings_test_voice">اختبار الصوت</string>
+    <string name="settings_install_voice">تثبيت بيانات الصوت العربي</string>
+    <string name="settings_voice_sample">مرحبًا، أنا مساعدي. هذا اختبار للصوت.</string>
+    <string name="settings_no_data_installer">لا يوجد تطبيق يثبّت بيانات الصوت على هذا الجهاز.</string>
+
+    <!-- الأوامر المحلية -->
+    <string name="local_time">الوقت الآن %1$s</string>
+    <string name="local_date">اليوم %1$s</string>
+    <string name="local_battery">نسبة البطارية %1$d بالمئة</string>
+    <string name="local_battery_unknown">لم أتمكن من معرفة نسبة البطارية</string>
+    <string name="local_greeting">أهلًا بك، أنا مساعدي. كيف أساعدك؟</string>
+</resources>

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="white">#FFFFFFFF</color>
+    <color name="mosaedi_primary">#0F766E</color>
+    <color name="mosaedi_primary_dark">#115E59</color>
+    <color name="mosaedi_background">#F4F7F6</color>
+    <color name="mosaedi_surface">#FFFFFFFF</color>
+    <color name="mosaedi_text">#1B2B2A</color>
+    <color name="mosaedi_text_secondary">#5B6B69</color>
+    <color name="mosaedi_stroke">#D5DFDD</color>
+    <color name="bubble_user">#0F766E</color>
+    <color name="bubble_user_text">#FFFFFFFF</color>
+    <color name="bubble_ai">#FFFFFFFF</color>
+    <color name="bubble_local">#FFF4D6</color>
+    <color name="status_idle_bg">#E3EFEC</color>
+    <color name="status_listening_bg">#D9ECFF</color>
+    <color name="status_thinking_bg">#FFF0C2</color>
+    <color name="status_speaking_bg">#DDF3DD</color>
+    <color name="status_error_bg">#FBD9D6</color>
+</resources>
