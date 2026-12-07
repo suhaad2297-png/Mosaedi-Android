@@ -116,7 +116,19 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     override fun onError(error: Int) {
                         listening = false
                         listenButton.text = "ابدأ الاستماع"
-                        status.text = "تعذر التعرف على الكلام (رمز $error). حاول مرة أخرى."
+                        val reason = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> "مشكلة في تسجيل الصوت"
+                            SpeechRecognizer.ERROR_CLIENT -> "خدمة التعرف أوقفت الطلب"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "إذن الميكروفون غير ممنوح"
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "تعذر الاتصال بخدمة التعرف. تحقق من الإنترنت."
+                            SpeechRecognizer.ERROR_NO_MATCH -> "لم أفهم الكلام. اقترب من الهاتف وحاول مجددًا."
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "خدمة التعرف مشغولة. انتظر قليلًا."
+                            SpeechRecognizer.ERROR_SERVER -> "خدمة التعرف لا تستجيب حاليًا"
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "لم أسمع كلامًا. اضغط الاستماع ثم تحدث."
+                            else -> "حدث خطأ في خدمة التعرف"
+                        }
+                        status.text = "$reason (رمز $error)"
+                        Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
                     }
                     override fun onResults(results: Bundle?) {
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -140,6 +152,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
             listening = true
             listenButton.text = "إيقاف"
+            status.text = "أفتح خدمة التعرف على الكلام… تحدث بعد سماع النغمة."
             speechRecognizer?.startListening(intent)
         } catch (e: Exception) {
             listening = false
