@@ -94,5 +94,5 @@
     <string name="local_date">اليوم %1$s</string>
     <string name="local_battery">نسبة البطارية %1$d بالمئة</string>
     <string name="local_battery_unknown">لم أتمكن من معرفة نسبة البطارية</string>
-    <string name="local_greeting">أهلًا بك، أنا مساعدي. كيف أساعدك؟</string>
+    <string name="local_greeting">أهلًا بك، أنا %1$s. كيف أساعدك؟</string>
 </resources>

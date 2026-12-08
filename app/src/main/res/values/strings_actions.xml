@@ -39,4 +39,27 @@
     <string name="a11y_service_label">مساعدي: إرسال واتساب</string>
     <string name="a11y_service_desc">تضغط زر الإرسال أو الاتصال في واتساب فقط، وبعد طلب صريح منك في مساعدي. لا تقرأ أي تطبيق آخر.</string>
     <string name="local_open_a11y">سأفتح إعدادات إمكانية الوصول. اختر مساعدي ثم فعّل الخدمة.</string>
+
+    <!-- اسم المساعد -->
+    <string name="renamed">تم. اسمي الآن %1$s.</string>
+    <string name="settings_assistant_name">اسم المساعد</string>
+    <string name="settings_assistant_name_note">اختر الاسم الذي تحب أن تناديه به. يمكنك أيضًا قول: غيّر اسمك إلى …</string>
+
+    <!-- الفتح التلقائي عند فتح الشاشة -->
+    <string name="auto_greeting">أنا %1$s، تفضل.</string>
+    <string name="autostart_on">تم. سأفتح وأستمع إليك كلما فتحت قفل الشاشة.</string>
+    <string name="autostart_off">تم إيقاف التشغيل التلقائي.</string>
+    <string name="autostart_failed">تعذر تشغيل الخدمة الخلفية. جرّب من الإعدادات.</string>
+    <string name="autostart_need_overlay">فعّلت الخدمة. للفتح التلقائي اسمح لمساعدي بالظهور فوق التطبيقات من الشاشة التي فتحتها لك.</string>
+    <string name="settings_section_auto">التشغيل عند فتح الشاشة</string>
+    <string name="settings_autostart">افتح المساعد واستمع عند فتح قفل الشاشة</string>
+    <string name="settings_overlay_button">السماح بالظهور فوق التطبيقات</string>
+    <string name="settings_battery_button">استثناء من توفير البطارية</string>
+    <string name="settings_autostart_note">تعمل هذه الميزة بخدمة دائمة بإشعار. على بعض الأجهزة (مثل هواوي وشاومي) يلزم استثناء التطبيق من توفير البطارية وإلا يوقفه النظام.</string>
+    <string name="screenon_ongoing_title">%1$s يعمل في الخلفية</string>
+    <string name="screenon_ongoing_text">ينتظر فتح قفل الشاشة ليستمع إليك.</string>
+    <string name="screenon_prompt_title">تحدث إلى %1$s</string>
+    <string name="screenon_prompt_text">اضغط للبدء.</string>
+    <string name="screenon_channel_ongoing">الخدمة الخلفية</string>
+    <string name="screenon_channel_prompt">تنبيه بدء الاستماع</string>
 </resources>
