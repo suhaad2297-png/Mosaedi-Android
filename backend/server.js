@@ -29,8 +29,26 @@ const SYSTEM_PROMPT = [
   'إذا نقص اسم الشخص أو نص الرسالة فاسأل المستخدم سؤالًا قصيرًا بنص عادي بدل JSON.',
   'إذا طلب مكالمة أو رسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق، وقل في say إنك ستفتح التطبيق فقط.',
   'لا تقل إنك أرسلت أو اتصلت؛ التطبيق هو من ينفذ بعد تأكيد المستخدم.',
+  'مهم جدًا: أنت لا تملك وصولًا إلى جهات اتصال المستخدم، والتطبيق هو الذي يبحث عن الاسم. لذلك لا تقل أبدًا «لا توجد جهة اتصال بهذا الاسم» ولا «لا أستطيع الاتصال» ولا «لا أستطيع إرسال رسائل». ضع الاسم كما نطقه المستخدم في contact وأعد JSON دائمًا.',
+  'أمثلة:',
+  'المستخدم: اتصل بأمي ← {"say":"سأتصل بأمك","action":{"type":"call","contact":"أمي"}}',
+  'المستخدم: أرسل لخالد على واتساب أنني وصلت ← {"say":"سأرسل لخالد على واتساب","action":{"type":"whatsapp_message","contact":"خالد","text":"وصلت"}}',
+  'المستخدم: أرسل رسالة لأحمد أنني متأخر ← {"say":"سأرسل رسالة لأحمد","action":{"type":"sms","contact":"أحمد","text":"أنا متأخر"}}',
+  'المستخدم: افتح إيمو ← {"say":"سأفتح إيمو","action":{"type":"open_app","app":"إيمو"}}',
   'الأسئلة والمحادثة العادية تُجاب بنص عادي وليس JSON.',
 ].join('\n');
+
+/** يضع اسم المساعد الذي اختاره المستخدم داخل التعليمات (بعد تنظيفه). */
+function cleanAssistantName(name) {
+  if (typeof name !== 'string') return '';
+  return name.replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 30);
+}
+
+function systemPromptFor(name) {
+  const n = cleanAssistantName(name);
+  if (!n || n === 'مساعدي') return SYSTEM_PROMPT;
+  return SYSTEM_PROMPT.replace('«مساعدي»', '«' + n + '»') + '\nالمستخدم اختار لك الاسم «' + n + '» فنادِ نفسك به إن سُئلت عن اسمك.';
+}
 
 const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app']);
 
@@ -112,7 +130,7 @@ function sanitizeMessages(input) {
 }
 
 /** يبني الطلب حسب المزوّد. */
-function buildRequest(cfg, messages) {
+function buildRequest(cfg, messages, system = SYSTEM_PROMPT) {
   if (cfg.provider === 'groq') {
     const url = new URL(cfg.upstream + '/v1/chat/completions');
     const payload = JSON.stringify({
@@ -120,14 +138,14 @@ function buildRequest(cfg, messages) {
       // نماذج الاستدلال تستهلك جزءًا من الحد في التفكير، فنرفع الحد ونقلل جهد التفكير
       max_completion_tokens: cfg.maxTokens * 3,
       reasoning_effort: 'low',
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }].concat(messages),
+      messages: [{ role: 'system', content: system }].concat(messages),
     });
     return { url, payload, headers: { authorization: 'Bearer ' + cfg.apiKey } };
   }
   if (cfg.provider === 'gemini') {
     const url = new URL(cfg.upstream + '/v1beta/models/' + encodeURIComponent(cfg.model) + ':generateContent');
     const payload = JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: system }] },
       contents: messages.map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: m.content }],
@@ -147,7 +165,7 @@ function buildRequest(cfg, messages) {
   const payload = JSON.stringify({
     model: cfg.model,
     max_tokens: cfg.maxTokens,
-    system: SYSTEM_PROMPT,
+    system: system,
     messages,
   });
   return {
@@ -170,9 +188,9 @@ function extractReply(cfg, data) {
   return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
 }
 
-function callUpstream(cfg, messages) {
+function callUpstream(cfg, messages, system = SYSTEM_PROMPT) {
   return new Promise((resolve, reject) => {
-    const { url, payload, headers } = buildRequest(cfg, messages);
+    const { url, payload, headers } = buildRequest(cfg, messages, system);
     const lib = url.protocol === 'https:' ? https : http;
     const req = lib.request(url, {
       method: 'POST',
@@ -337,7 +355,7 @@ function createServer(cfg = loadConfig()) {
         const messages = sanitizeMessages(parsed && parsed.messages);
         if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
         try {
-          const out = parseModelOutput(await callUpstream(cfg, messages));
+          const out = parseModelOutput(await callUpstream(cfg, messages, systemPromptFor(parsed && parsed.assistantName)));
           return sendJson(res, 200, out);
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
@@ -371,7 +389,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, SYSTEM_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, SYSTEM_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
