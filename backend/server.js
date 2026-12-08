@@ -10,12 +10,52 @@ const https = require('node:https');
 const crypto = require('node:crypto');
 
 const SYSTEM_PROMPT = [
-  'أنت «مساعدي»، مساعد صوتي عربي ودود.',
+  'أنت «مساعدي»، مساعد صوتي عربي ودود. أغلب مستخدميك مكفوفون أو ضعاف البصر ويتحدثون إليك بالصوت.',
   'أجب دائمًا بالعربية الفصحى المبسطة ما لم يكتب المستخدم بلغة أخرى.',
   'اجعل الرد قصيرًا ومباشرًا (جملتان إلى أربع جمل) لأنه سيُقرأ بصوت عالٍ.',
   'لا تستخدم Markdown ولا رموزًا زخرفية ولا قوائم مرقّمة طويلة.',
   'إذا لم تكن متأكدًا من معلومة فقل ذلك صراحةً ولا تختلق.',
+  '',
+  'تنفيذ المهام على الهاتف:',
+  'إذا طلب المستخدم تنفيذ مهمة (اتصال، إرسال رسالة، فتح تطبيق) فأجب بكائن JSON واحد فقط، بلا أي نص قبله أو بعده وبلا علامات ```، بهذا الشكل:',
+  '{"say":"جملة قصيرة تلخص ما فهمته","action":{"type":"...","contact":"...","text":"...","app":"..."}}',
+  'قيم type المسموحة فقط:',
+  '- call: اتصال هاتفي عادي (الحقل contact).',
+  '- sms: رسالة نصية SMS (الحقلان contact و text).',
+  '- whatsapp_message: رسالة واتساب (الحقلان contact و text).',
+  '- whatsapp_call: مكالمة صوتية عبر واتساب (الحقل contact).',
+  '- open_app: فتح تطبيق (الحقل app مثل: إيمو، تيليجرام، يوتيوب).',
+  'قواعد: contact هو الاسم أو الرقم كما نطقه المستخدم. text هو نص الرسالة فقط، بصياغة مهذبة وسليمة، دون إضافة ما لم يطلبه المستخدم.',
+  'إذا نقص اسم الشخص أو نص الرسالة فاسأل المستخدم سؤالًا قصيرًا بنص عادي بدل JSON.',
+  'إذا طلب مكالمة أو رسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق، وقل في say إنك ستفتح التطبيق فقط.',
+  'لا تقل إنك أرسلت أو اتصلت؛ التطبيق هو من ينفذ بعد تأكيد المستخدم.',
+  'الأسئلة والمحادثة العادية تُجاب بنص عادي وليس JSON.',
 ].join('\n');
+
+const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app']);
+
+/** يحوّل مخرجات النموذج إلى {reply, action?}. إن لم تكن JSON صالحًا يعيد النص كما هو. */
+function parseModelOutput(raw) {
+  const text = String(raw || '').trim();
+  const a = text.indexOf('{');
+  const b = text.lastIndexOf('}');
+  if (a !== -1 && b > a) {
+    try {
+      const obj = JSON.parse(text.slice(a, b + 1));
+      const say = typeof obj.say === 'string' ? obj.say.trim() : '';
+      const act = obj.action;
+      if (act && typeof act === 'object' && ACTION_TYPES.has(act.type)) {
+        const str = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+        return {
+          reply: say || 'حاضر.',
+          action: { type: act.type, contact: str(act.contact, 80), text: str(act.text, 1000), app: str(act.app, 60) },
+        };
+      }
+      if (say) return { reply: say };
+    } catch (_) { /* ليس JSON: نعامله كنص عادي */ }
+  }
+  return { reply: text };
+}
 
 function loadConfig(env = process.env) {
   const groqKey = env.GROQ_API_KEY || '';
@@ -42,6 +82,10 @@ function loadConfig(env = process.env) {
     port: Number(env.PORT || 8787),
     provider,
     ...byProvider[provider],
+    groqKey: groqKey,
+    groqBase: (env.GROQ_BASE_URL || 'https://api.groq.com/openai').replace(/\/+$/, ''),
+    sttModel: env.GROQ_STT_MODEL || 'whisper-large-v3-turbo',
+    maxAudioBytes: Number(env.MAX_AUDIO_BYTES || 4 * 1024 * 1024),
     appToken: env.MOSAEDI_APP_TOKEN || '',
     maxTokens: Number(env.MAX_TOKENS || 700),
     ratePerMinute: Number(env.RATE_PER_MINUTE || 30),
@@ -163,6 +207,74 @@ function callUpstream(cfg, messages) {
   });
 }
 
+
+function readBodyBuffer(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function httpPost(urlStr, headers, body, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const lib = url.protocol === 'https:' ? https : http;
+    const req = lib.request(url, {
+      method: 'POST',
+      timeout: timeoutMs,
+      headers: Object.assign({ 'content-length': body.length }, headers),
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('upstream timeout'), { timeout: true })));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function buildMultipart(fields, file) {
+  const boundary = '----mosaedi' + crypto.randomBytes(12).toString('hex');
+  const parts = [];
+  for (const [k, v] of Object.entries(fields)) {
+    parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + v + '\r\n'));
+  }
+  parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="' + file.name + '"\r\nContent-Type: ' + file.type + '\r\n\r\n'));
+  parts.push(file.data);
+  parts.push(Buffer.from('\r\n--' + boundary + '--\r\n'));
+  return { body: Buffer.concat(parts), contentType: 'multipart/form-data; boundary=' + boundary };
+}
+
+/** تحويل الكلام إلى نص عبر Groq (Whisper). مستقل عن مزوّد الدردشة. */
+async function transcribe(cfg, audio) {
+  const mp = buildMultipart(
+    { model: cfg.sttModel, language: 'ar', response_format: 'json', temperature: '0' },
+    { name: 'audio.wav', type: 'audio/wav', data: audio }
+  );
+  const r = await httpPost(
+    cfg.groqBase + '/v1/audio/transcriptions',
+    { authorization: 'Bearer ' + cfg.groqKey, 'content-type': mp.contentType },
+    mp.body,
+    cfg.upstreamTimeoutMs
+  );
+  if (r.status < 200 || r.status >= 300) {
+    const err = new Error('stt upstream status ' + r.status);
+    err.upstreamStatus = r.status;
+    throw err;
+  }
+  let data;
+  try { data = JSON.parse(r.text); } catch (_) { throw new Error('bad stt body'); }
+  return String(data.text || '').trim();
+}
+
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' });
@@ -213,7 +325,7 @@ function createServer(cfg = loadConfig()) {
     try {
       const path = (req.url || '').split('?')[0];
       if (req.method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), provider: cfg.provider, model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
+        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), sttConfigured: Boolean(cfg.groqKey), provider: cfg.provider, model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
       }
       if (req.method === 'POST' && path === '/v1/chat') {
         if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
@@ -225,11 +337,27 @@ function createServer(cfg = loadConfig()) {
         const messages = sanitizeMessages(parsed && parsed.messages);
         if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
         try {
-          const reply = await callUpstream(cfg, messages);
-          return sendJson(res, 200, { reply });
+          const out = parseModelOutput(await callUpstream(cfg, messages));
+          return sendJson(res, 200, out);
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[upstream]', e.message); // لا نطبع المفتاح ولا نصوص المستخدم
+          return sendJson(res, 502, { error: 'upstream_error' });
+        }
+      }
+      if (req.method === 'POST' && path === '/v1/transcribe') {
+        if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
+        if (limited(req)) return sendJson(res, 429, { error: 'rate_limited' });
+        if (!cfg.groqKey) return sendJson(res, 503, { error: 'stt_not_configured' });
+        let audio;
+        try { audio = await readBodyBuffer(req, cfg.maxAudioBytes); }
+        catch (e) { return sendJson(res, e.status === 413 ? 413 : 400, { error: e.status === 413 ? 'too_large' : 'invalid_audio' }); }
+        if (audio.length < 2000) return sendJson(res, 400, { error: 'invalid_audio' });
+        try {
+          return sendJson(res, 200, { text: await transcribe(cfg, audio) });
+        } catch (e) {
+          if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
+          console.error('[stt]', e.message);
           return sendJson(res, 502, { error: 'upstream_error' });
         }
       }
@@ -243,7 +371,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, SYSTEM_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, SYSTEM_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
