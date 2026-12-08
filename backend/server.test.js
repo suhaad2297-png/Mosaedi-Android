@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createServer, loadConfig, sanitizeMessages } = require('./server');
+const { createServer, loadConfig, sanitizeMessages, parseModelOutput } = require('./server');
 
 const SECRET_KEY = 'sk-test-SECRET-KEY-123';
 
@@ -117,4 +117,95 @@ test('sanitizeMessages: دمج المتتالية وحذف البداية غير
     { role: 'user', content: 'u3' },
   ]);
   assert.equal(sanitizeMessages([{ role: 'user', content: 'x' }, { role: 'assistant', content: 'y' }]), null);
+});
+
+
+test('parseModelOutput: نص عادي يبقى كما هو', () => {
+  assert.deepEqual(parseModelOutput('أهلًا بك'), { reply: 'أهلًا بك' });
+});
+
+test('parseModelOutput: JSON مع إجراء صالح (حتى لو داخل أسوار ```)', () => {
+  const raw = '```json\n{"say":"سأرسل لأحمد","action":{"type":"whatsapp_message","contact":" أحمد ","text":"وصلت"}}\n```';
+  assert.deepEqual(parseModelOutput(raw), {
+    reply: 'سأرسل لأحمد',
+    action: { type: 'whatsapp_message', contact: 'أحمد', text: 'وصلت', app: '' },
+  });
+});
+
+test('parseModelOutput: نوع إجراء غير مسموح يُتجاهل', () => {
+  const out = parseModelOutput('{"say":"تم","action":{"type":"delete_everything","contact":"x"}}');
+  assert.deepEqual(out, { reply: 'تم' });
+});
+
+test('الدردشة تُرجع action عندما يعيد النموذج JSON', async () => {
+  const modelText = JSON.stringify({ say: 'سأتصل بأمي', action: { type: 'call', contact: 'أمي' } });
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: modelText }] }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const app = createServer({ ...loadConfig({}), apiKey: 'k', appToken: '', upstream: `http://127.0.0.1:${upPort}` });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'اتصل بأمي' }] }),
+  });
+  const j = await r.json();
+  assert.equal(r.status, 200);
+  assert.equal(j.reply, 'سأتصل بأمي');
+  assert.equal(j.action.type, 'call');
+  assert.equal(j.action.contact, 'أمي');
+  app.close(); upstream.close();
+});
+
+test('transcribe: 503 بدون مفتاح Groq، و401 بدون توكن', async () => {
+  const app = createServer({ ...loadConfig({}), appToken: 'tok', groqKey: '' });
+  const port = await listen(app);
+  const audio = Buffer.alloc(5000, 1);
+  const noTok = await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', body: audio });
+  assert.equal(noTok.status, 401);
+  const noKey = await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', headers: { authorization: 'Bearer tok' }, body: audio });
+  assert.equal(noKey.status, 503);
+  assert.equal((await noKey.json()).error, 'stt_not_configured');
+  app.close();
+});
+
+test('transcribe: يرسل multipart إلى Groq ويعيد النص دون تسريب المفتاح', async () => {
+  const seen = {};
+  const groq = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.url = req.url;
+      seen.auth = req.headers.authorization;
+      seen.ctype = req.headers['content-type'];
+      seen.body = Buffer.concat(chunks).toString('latin1');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: ' اتصل بأحمد ' }));
+    });
+  });
+  const gPort = await listen(groq);
+  const app = createServer({ ...loadConfig({}), appToken: '', groqKey: 'gsk-SECRET', groqBase: `http://127.0.0.1:${gPort}` });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', body: Buffer.alloc(5000, 1) });
+  const t = await r.text();
+  assert.equal(r.status, 200);
+  assert.equal(JSON.parse(t).text, 'اتصل بأحمد');
+  assert.ok(!t.includes('gsk-SECRET'));
+  assert.equal(seen.url, '/v1/audio/transcriptions');
+  assert.equal(seen.auth, 'Bearer gsk-SECRET');
+  assert.ok(seen.ctype.startsWith('multipart/form-data; boundary='));
+  assert.ok(seen.body.includes('name="language"') && seen.body.includes('whisper-large-v3-turbo'));
+  app.close(); groq.close();
+});
+
+test('transcribe: صوت قصير جدًا يُرفض 400', async () => {
+  const app = createServer({ ...loadConfig({}), appToken: '', groqKey: 'g' });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', body: Buffer.alloc(10) });
+  assert.equal(r.status, 400);
+  app.close();
 });
