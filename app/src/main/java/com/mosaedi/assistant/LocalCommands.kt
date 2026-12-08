@@ -3,11 +3,11 @@ package com.mosaedi.assistant
 import java.util.Locale
 
 /**
- * الأوامر المحلية الموجودة في النسخة الأولى (الوقت، التاريخ، البطارية، التحية) — تعمل بدون إنترنت.
+ * الأوامر المحلية الموجودة في النسخة الأولى (الوقت، التاريخ، البطارية، التحية، فتح إعدادات خدمة الوصول) — تعمل بدون إنترنت.
  * أي كلام آخر (أو أي جملة طويلة) يذهب إلى الذكاء الاصطناعي.
  */
 object LocalCommands {
-    enum class Kind { TIME, DATE, BATTERY, GREETING }
+    enum class Kind { TIME, DATE, BATTERY, GREETING, ACCESSIBILITY }
 
     private const val MAX_WORDS = 6
 
@@ -35,6 +35,7 @@ object LocalCommands {
         fun isExactly(vararg keys: String) = keys.any { n == normalize(it) }
 
         return when {
+            has("خدمة الوصول", "امكانية الوصول", "إمكانية الوصول", "الارسال التلقائي", "الإرسال التلقائي") -> Kind.ACCESSIBILITY
             has("البطارية") -> Kind.BATTERY
             has("الوقت", "الساعة") -> Kind.TIME
             has("التاريخ", "أي يوم") || isExactly("اليوم", "ما اليوم", "ما هو اليوم") -> Kind.DATE

@@ -18,6 +18,11 @@ class AiException(val kind: Kind, message: String) : Exception(message) {
 
 data class HealthStatus(val aiConfigured: Boolean, val model: String?)
 
+/** إجراء طلبه الذكاء الاصطناعي (اتصال، رسالة، فتح تطبيق). لا يُنفَّذ قبل تأكيد المستخدم. */
+data class ActionRequest(val type: String, val contact: String, val text: String, val app: String)
+
+data class ChatResult(val reply: String, val action: ActionRequest?)
+
 /**
  * عميل الخادم الخلفي. التطبيق لا يتصل بمزوّد الذكاء الاصطناعي مباشرة ولا يحمل أي مفتاح؛
  * يرسل الرسائل إلى خادمك (POST /v1/chat) والخادم هو من يملك المفتاح.
@@ -54,11 +59,67 @@ object AiClient {
         return reply.trim()
     }
 
-    fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>): String {
+    /** يقرأ الرد مع الإجراء الاختياري (action) إن وُجد. */
+    fun parseResult(body: String): ChatResult {
+        val reply = parseReply(body)
+        val action = try {
+            val a = JSONObject(body).optJSONObject("action")
+            if (a == null) null else ActionRequest(
+                type = a.optString("type", "").trim(),
+                contact = a.optString("contact", "").trim(),
+                text = a.optString("text", "").trim(),
+                app = a.optString("app", "").trim()
+            ).takeIf { it.type.isNotEmpty() }
+        } catch (e: JSONException) {
+            null
+        }
+        return ChatResult(reply, action)
+    }
+
+    fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>): String =
+        chatResult(baseUrl, token, history).reply
+
+    fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>): ChatResult {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history), CHAT_READ_TIMEOUT_MS)
         if (code !in 200..299) throw statusError(code)
-        return parseReply(text)
+        return parseResult(text)
+    }
+
+    /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. */
+    fun transcribe(baseUrl: String, token: String, wav: ByteArray): String {
+        val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$base/v1/transcribe").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = CHAT_READ_TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "audio/wav")
+                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                setFixedLengthStreamingMode(wav.size)
+                outputStream.use { it.write(wav) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) throw statusError(code)
+            return try {
+                JSONObject(text).optString("text", "").trim()
+            } catch (e: JSONException) {
+                throw AiException(AiException.Kind.BAD_RESPONSE, "invalid stt json")
+            }
+        } catch (e: MalformedURLException) {
+            throw AiException(AiException.Kind.NOT_CONFIGURED, "malformed url")
+        } catch (e: SocketTimeoutException) {
+            throw AiException(AiException.Kind.TIMEOUT, "timeout")
+        } catch (e: IOException) {
+            throw AiException(AiException.Kind.NO_INTERNET, e.javaClass.simpleName)
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     fun health(baseUrl: String, token: String): HealthStatus {

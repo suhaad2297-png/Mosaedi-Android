@@ -9,7 +9,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -33,13 +37,15 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsController.Listener {
+class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsController.Listener, WavRecorder.Callback {
 
     private lateinit var prefs: Prefs
     private lateinit var db: ChatDb
     private lateinit var adapter: MessageAdapter
     private lateinit var voice: VoiceController
     private lateinit var tts: TtsController
+    private lateinit var recorder: WavRecorder
+    private lateinit var actions: ActionExecutor
 
     private lateinit var root: View
     private lateinit var statusBar: View
@@ -56,6 +62,17 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private var state = AssistantState.IDLE
     private var requestSeq = 0
     private var lastWasVoice = false
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var tone: ToneGenerator? = null
+
+    /** إجراء ينتظر قول المستخدم «نعم». */
+    private var pendingPlan: ActionExecutor.Plan? = null
+    /** إجراء ينتظر منح إذن من النظام ثم يُعاد تحضيره. */
+    private var pendingPermissionAction: ActionRequest? = null
+    private var listenAfterSpeak = false
+    private var usingRecorder = false
+    private var serverSttOk = true
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -78,6 +95,17 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (!text.isNullOrBlank()) submit(text, fromVoice = true) else setState(AssistantState.IDLE)
     }
 
+    private val actionPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val action = pendingPermissionAction
+        pendingPermissionAction = null
+        if (action == null) return@registerForActivityResult
+        if (result.isNotEmpty() && result.values.all { it }) {
+            prepareAction(action, permissionAlreadyAsked = true)
+        } else {
+            localAnnounce(getString(R.string.act_permission_denied))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -85,6 +113,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         db = ChatDb(this)
         voice = VoiceController(this, this)
         tts = TtsController(this, this)
+        recorder = WavRecorder(this)
+        actions = ActionExecutor(this)
+        tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: Exception) { null }
 
         root = findViewById(R.id.root)
         statusBar = findViewById(R.id.statusBar)
@@ -115,7 +146,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         messages.adapter = adapter
 
         micButton.setOnClickListener {
-            if (state == AssistantState.LISTENING) voice.finish() else requestListening()
+            if (state == AssistantState.LISTENING) {
+                if (usingRecorder) {
+                    if (recorder.isRecording) recorder.stop() else { usingRecorder = false; setState(AssistantState.IDLE) }
+                } else voice.finish()
+            } else requestListening()
         }
         sendButton.setOnClickListener {
             val text = input.text?.toString().orEmpty()
@@ -125,6 +160,21 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         conversationId = prefs.currentConversationId
         loadConversation()
         setState(AssistantState.IDLE)
+        handleResultIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleResultIntent(intent)
+    }
+
+    /** تعيدنا خدمة الوصول إلى هنا بعد إرسال رسالة واتساب لنخبر المستخدم بالنتيجة. */
+    private fun handleResultIntent(i: Intent?) {
+        if (i == null) return
+        val r = i.getStringExtra(MosaediAccessibilityService.EXTRA_RESULT) ?: return
+        i.removeExtra(MosaediAccessibilityService.EXTRA_RESULT)
+        if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(getString(R.string.act_wa_sent_confirmed))
     }
 
     override fun onResume() {
@@ -137,6 +187,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     override fun onStop() {
+        recorder.cancel()
+        usingRecorder = false
         if (state == AssistantState.LISTENING) {
             voice.cancel()
             setState(AssistantState.IDLE)
@@ -147,6 +199,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     override fun onDestroy() {
+        recorder.cancel()
+        tone?.release()
         voice.destroy()
         tts.shutdown()
         executor.shutdown()
@@ -171,6 +225,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun newConversation() {
         requestSeq++
         voice.cancel()
+        recorder.cancel()
+        usingRecorder = false
+        pendingPlan = null
         tts.stop()
         conversationId = -1L
         prefs.currentConversationId = -1L
@@ -194,8 +251,27 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (clean.isEmpty()) return
         tts.stop()
         voice.cancel()
+        recorder.cancel()
+        usingRecorder = false
         lastWasVoice = fromVoice
         input.text = null
+
+        val plan = pendingPlan
+        if (plan != null) {
+            pendingPlan = null
+            when (Confirmation.parse(clean)) {
+                Confirmation.Answer.YES -> {
+                    val outcome = actions.execute(plan)
+                    localExchange(clean, outcome.message)
+                    return
+                }
+                Confirmation.Answer.NO -> {
+                    localExchange(clean, getString(R.string.act_cancelled))
+                    return
+                }
+                Confirmation.Answer.OTHER -> Unit // أمر جديد: تجاهل الإجراء المعلّق
+            }
+        }
         val seq = ++requestSeq
         setState(AssistantState.THINKING)
 
@@ -223,13 +299,95 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
             if (!Net.isOnline(this)) throw AiException(AiException.Kind.NO_INTERNET, "offline")
             val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
-            val reply = AiClient.chat(prefs.backendUrl, prefs.appToken, history)
-            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = false)
+            val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history)
+            val action = result.action
+            if (action != null) {
+                prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked = false)
+                return
+            }
+            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, result.reply, isLocal = false)
             postUi { if (seq == requestSeq) deliverReply(m) }
         } catch (e: AiException) {
             postUi { if (seq == requestSeq) onAiFailure(e.kind) }
         } catch (e: Exception) {
             postUi { if (seq == requestSeq) onAiFailure(AiException.Kind.BAD_RESPONSE) }
+        }
+    }
+
+    /** يحضّر الإجراء (بحث جهات الاتصال...) على الخيط الخلفي ثم يطلب التأكيد من المستخدم. */
+    private fun prepareActionOnWorker(convId: Long, seq: Int, action: ActionRequest, permissionAlreadyAsked: Boolean) {
+        when (val prepared = actions.prepare(action)) {
+            is ActionExecutor.Prepared.Failed -> {
+                val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, prepared.message, isLocal = true)
+                postUi { if (seq == requestSeq) deliverReply(m) }
+            }
+            is ActionExecutor.Prepared.NeedPermission -> {
+                if (permissionAlreadyAsked) {
+                    val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, getString(R.string.act_permission_denied), isLocal = true)
+                    postUi { if (seq == requestSeq) deliverReply(m) }
+                } else {
+                    postUi {
+                        if (seq != requestSeq) return@postUi
+                        pendingPermissionAction = action
+                        setState(AssistantState.IDLE)
+                        if (prefs.speakReplies) tts.speak(getString(R.string.act_permission_needed), prefs.speechRate, prefs.pitch)
+                        actionPermissions.launch(prepared.permissions.toTypedArray())
+                    }
+                }
+            }
+            is ActionExecutor.Prepared.Ready -> {
+                val plan = prepared.plan
+                if (plan.confirmText.isEmpty()) {
+                    // فتح تطبيق: لا يحتاج تأكيدًا
+                    postUi {
+                        if (seq != requestSeq) return@postUi
+                        val outcome = actions.execute(plan)
+                        executor.execute {
+                            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, outcome.message, isLocal = true)
+                            postUi { if (seq == requestSeq) deliverReply(m) }
+                        }
+                    }
+                } else {
+                    val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, plan.confirmText, isLocal = true)
+                    postUi {
+                        if (seq != requestSeq) return@postUi
+                        pendingPlan = plan
+                        listenAfterSpeak = lastWasVoice
+                        deliverReply(m)
+                    }
+                }
+            }
+        }
+    }
+
+    /** بعد منح إذن: أعد تحضير الإجراء نفسه. */
+    private fun prepareAction(action: ActionRequest, permissionAlreadyAsked: Boolean) {
+        val convId = conversationId
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+        executor.execute { prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked) }
+    }
+
+    /** يحفظ رسالة المستخدم وردًا محليًا (بدون الذكاء الاصطناعي) ويقرأه. */
+    private fun localExchange(userText: String, reply: String, speak: Boolean = true) {
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+        executor.execute {
+            val convId = ensureConversation(userText)
+            val u = db.addMessage(convId, ChatMessage.ROLE_USER, userText)
+            postUi { appendMessage(u) }
+            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = true)
+            postUi { if (seq == requestSeq) { if (speak) deliverReply(m) else { appendMessage(m); setState(AssistantState.IDLE) } } }
+        }
+    }
+
+    /** يعلن نتيجة (بلا رسالة مستخدم) ويقرؤها. */
+    private fun localAnnounce(reply: String) {
+        val seq = ++requestSeq
+        executor.execute {
+            val convId = ensureConversation(reply)
+            val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = true)
+            postUi { if (seq == requestSeq) deliverReply(m) }
         }
     }
 
@@ -261,7 +419,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private fun deliverReply(m: ChatMessage) {
         appendMessage(m)
-        if (prefs.speakReplies) {
+        if (prefs.speakReplies || pendingPlan != null) {
             setState(AssistantState.SPEAKING)
             tts.speak(m.content, prefs.speechRate, prefs.pitch)
         } else {
@@ -282,7 +440,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     private fun maybeAutoListen() {
-        if (prefs.autoListen && lastWasVoice) requestListening()
+        if (listenAfterSpeak || (prefs.autoListen && lastWasVoice)) requestListening()
     }
 
     // ───────────── الأوامر المحلية ─────────────
@@ -302,6 +460,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             else getString(R.string.local_battery_unknown)
         }
         LocalCommands.Kind.GREETING -> getString(R.string.local_greeting)
+        LocalCommands.Kind.ACCESSIBILITY -> {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: ActivityNotFoundException) { /* تجاهل */ }
+            getString(R.string.local_open_a11y)
+        }
     }
 
     // ───────────── الميكروفون ─────────────
@@ -315,7 +479,21 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         }
     }
 
+    private fun shouldUseServerStt(): Boolean =
+        serverSttOk && AiClient.normalizeBaseUrl(prefs.backendUrl) != null && Net.isOnline(this)
+
     private fun beginListening() {
+        listenAfterSpeak = false
+        if (shouldUseServerStt()) {
+            // نعمل عبر الخادم: يصلح على الأجهزة التي لا تحتوي خدمة تعرف على الكلام من Google
+            usingRecorder = true
+            setState(AssistantState.LISTENING)
+            tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            uiHandler.postDelayed({
+                if (state == AssistantState.LISTENING && usingRecorder && !recorder.isRecording) recorder.start()
+            }, 300)
+            return
+        }
         if (voice.isAvailable()) {
             voice.start()
             setState(AssistantState.LISTENING)
@@ -331,6 +509,53 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         } catch (e: ActivityNotFoundException) {
             showError(getString(R.string.err_speech_unavailable))
         }
+    }
+
+    override fun onRecordingStarted() {
+        if (state == AssistantState.LISTENING) statusText.setText(R.string.state_listening)
+    }
+
+    override fun onRecordingFinished(wav: ByteArray?, heardSpeech: Boolean) {
+        usingRecorder = false
+        if (state != AssistantState.LISTENING) return
+        tone?.startTone(ToneGenerator.TONE_PROP_ACK, 120)
+        if (wav == null) {
+            showError(getString(R.string.err_audio), getString(R.string.mic_start)) { requestListening() }
+            return
+        }
+        if (!heardSpeech) {
+            showError(getString(R.string.err_speech_timeout), getString(R.string.mic_start)) { requestListening() }
+            return
+        }
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+        executor.execute {
+            try {
+                val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav)
+                postUi {
+                    if (seq != requestSeq) return@postUi
+                    if (text.isBlank()) {
+                        showError(getString(R.string.err_no_match), getString(R.string.mic_start)) { requestListening() }
+                    } else {
+                        submit(text, fromVoice = true)
+                    }
+                }
+            } catch (e: AiException) {
+                postUi { if (seq == requestSeq) onSttFailure(e.kind) }
+            } catch (e: Exception) {
+                postUi { if (seq == requestSeq) onSttFailure(AiException.Kind.BAD_RESPONSE) }
+            }
+        }
+    }
+
+    private fun onSttFailure(kind: AiException.Kind) {
+        if (kind == AiException.Kind.AI_UNAVAILABLE) {
+            // الخادم بلا مفتاح تحويل الكلام: ارجع إلى تعرف النظام
+            serverSttOk = false
+            showError(getString(R.string.err_stt_unavailable))
+            return
+        }
+        onAiFailure(kind)
     }
 
     override fun onListening() { setState(AssistantState.LISTENING) }
