@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- تأكيد الإجراءات -->
+    <string name="confirm_call">هل أتصل بـ %1$s؟ قل نعم أو لا.</string>
+    <string name="confirm_sms">سأرسل رسالة نصية إلى %1$s تقول: %2$s. هل أرسلها؟ قل نعم أو لا.</string>
+    <string name="confirm_wa_message">سأرسل رسالة واتساب إلى %1$s تقول: %2$s. هل أرسلها؟ قل نعم أو لا.</string>
+    <string name="confirm_wa_call">هل أتصل بـ %1$s عبر واتساب؟ قل نعم أو لا.</string>
+    <string name="act_cancelled">تم الإلغاء.</string>
+
+    <!-- نتائج التنفيذ -->
+    <string name="act_calling">جارٍ الاتصال بـ %1$s.</string>
+    <string name="act_sms_sent">تم إرسال الرسالة النصية إلى %1$s.</string>
+    <string name="act_sms_manual">فتحت تطبيق الرسائل والنص جاهز لـ %1$s. اضغط إرسال.</string>
+    <string name="act_wa_sending">فتحت محادثة %1$s وسأضغط إرسال تلقائيًا.</string>
+    <string name="act_wa_manual">فتحت محادثة %1$s والرسالة مكتوبة. اضغط زر الإرسال. ولإرسالها تلقائيًا قل: افتح إعدادات خدمة الوصول، ثم فعّل خدمة مساعدي.</string>
+    <string name="act_wa_calling">جارٍ الاتصال بـ %1$s عبر واتساب.</string>
+    <string name="act_wa_call_manual">فتحت محادثة %1$s. اضغط زر الاتصال الصوتي. ولتفعيل الاتصال التلقائي قل: افتح إعدادات خدمة الوصول.</string>
+    <string name="act_app_opened">فتحت %1$s. التحكم داخل هذا التطبيق غير مدعوم بعد، فستكمل بنفسك.</string>
+    <string name="act_wa_sent_confirmed">تم إرسال الرسالة عبر واتساب.</string>
+
+    <!-- أخطاء الإجراءات -->
+    <string name="act_unknown">لم أفهم المهمة المطلوبة.</string>
+    <string name="act_no_contact">لم أفهم اسم الشخص. من تريد؟</string>
+    <string name="act_no_text">لم أفهم نص الرسالة. ماذا تريد أن تكتب؟</string>
+    <string name="act_no_app">لم أفهم اسم التطبيق.</string>
+    <string name="act_not_found">لم أجد %1$s في جهات الاتصال.</string>
+    <string name="act_ambiguous">وجدت أكثر من اسم: %1$s. قل الاسم كاملًا.</string>
+    <string name="act_bad_number">رقم %1$s غير صالح لواتساب. يجب أن يكون بصيغة دولية.</string>
+    <string name="act_wa_missing">واتساب غير مثبّت على هذا الجهاز.</string>
+    <string name="act_app_not_found">لم أجد تطبيقًا باسم %1$s.</string>
+    <string name="act_permission_denied">لم يُمنح الإذن المطلوب. فعّله من إعدادات التطبيق ثم أعد المحاولة.</string>
+    <string name="act_permission_needed">أحتاج إذنك لتنفيذ ذلك. وافق على الطلب الذي سيظهر.</string>
+    <string name="act_failed">تعذر تنفيذ المهمة.</string>
+
+    <!-- التعرف على الكلام عبر الخادم -->
+    <string name="err_stt_unavailable">التعرف على الكلام عبر الخادم غير مفعّل، سأستخدم تعرف النظام.</string>
+
+    <!-- خدمة الوصول -->
+    <string name="a11y_service_label">مساعدي: إرسال واتساب</string>
+    <string name="a11y_service_desc">تضغط زر الإرسال أو الاتصال في واتساب فقط، وبعد طلب صريح منك في مساعدي. لا تقرأ أي تطبيق آخر.</string>
+    <string name="local_open_a11y">سأفتح إعدادات إمكانية الوصول. اختر مساعدي ثم فعّل الخدمة.</string>
+</resources>
