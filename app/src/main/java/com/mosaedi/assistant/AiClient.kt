@@ -41,12 +41,14 @@ object AiClient {
         return if (ok) t else null
     }
 
-    fun buildChatBody(history: List<Pair<String, String>>): String {
+    fun buildChatBody(history: List<Pair<String, String>>, assistantName: String = ""): String {
         val arr = JSONArray()
         for ((role, content) in history) {
             arr.put(JSONObject().put("role", role).put("content", content))
         }
-        return JSONObject().put("messages", arr).put("lang", "ar").toString()
+        val body = JSONObject().put("messages", arr).put("lang", "ar")
+        if (assistantName.isNotBlank()) body.put("assistantName", assistantName.trim())
+        return body.toString()
     }
 
     fun parseReply(body: String): String {
@@ -79,9 +81,9 @@ object AiClient {
     fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>): String =
         chatResult(baseUrl, token, history).reply
 
-    fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>): ChatResult {
+    fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>, assistantName: String = ""): ChatResult {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
-        val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history), CHAT_READ_TIMEOUT_MS)
+        val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history, assistantName), CHAT_READ_TIMEOUT_MS)
         if (code !in 200..299) throw statusError(code)
         return parseResult(text)
     }

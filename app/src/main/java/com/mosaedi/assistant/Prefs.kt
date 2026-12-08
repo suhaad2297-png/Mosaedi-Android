@@ -30,17 +30,31 @@ class Prefs(context: Context) {
         get() = sp.getFloat(K_PITCH, 1.0f)
         set(v) = sp.edit().putFloat(K_PITCH, v).apply()
 
+    /** اسم المساعد: يختاره المستخدم (مثلًا «سعد»)، ويُقرأ في الترحيب ويُرسل للذكاء الاصطناعي. */
+    var assistantName: String
+        get() = sp.getString(K_NAME, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_NAME
+        set(v) = sp.edit().putString(K_NAME, v.trim().take(MAX_NAME_LENGTH).ifEmpty { DEFAULT_NAME }).apply()
+
+    /** تشغيل المساعد تلقائيًا (استماع) عند فتح قفل الشاشة. */
+    var autoStart: Boolean
+        get() = sp.getBoolean(K_AUTOSTART, false)
+        set(v) = sp.edit().putBoolean(K_AUTOSTART, v).apply()
+
     var currentConversationId: Long
         get() = sp.getLong(K_CONV, -1L)
         set(v) = sp.edit().putLong(K_CONV, v).apply()
 
-    private companion object {
-        const val K_URL = "backend_url"
-        const val K_TOKEN = "app_token"
-        const val K_SPEAK = "speak_replies"
-        const val K_AUTO = "auto_listen"
-        const val K_RATE = "speech_rate"
-        const val K_PITCH = "pitch"
-        const val K_CONV = "current_conversation"
+    companion object {
+        const val DEFAULT_NAME = "مساعدي"
+        const val MAX_NAME_LENGTH = 24
+        private const val K_NAME = "assistant_name"
+        private const val K_AUTOSTART = "auto_start"
+        private const val K_URL = "backend_url"
+        private const val K_TOKEN = "app_token"
+        private const val K_SPEAK = "speak_replies"
+        private const val K_AUTO = "auto_listen"
+        private const val K_RATE = "speech_rate"
+        private const val K_PITCH = "pitch"
+        private const val K_CONV = "current_conversation"
     }
 }

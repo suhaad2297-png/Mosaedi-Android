@@ -7,7 +7,7 @@ import java.util.Locale
  * أي كلام آخر (أو أي جملة طويلة) يذهب إلى الذكاء الاصطناعي.
  */
 object LocalCommands {
-    enum class Kind { TIME, DATE, BATTERY, GREETING, ACCESSIBILITY }
+    enum class Kind { TIME, DATE, BATTERY, GREETING, ACCESSIBILITY, AUTOSTART_ON, AUTOSTART_OFF }
 
     private const val MAX_WORDS = 6
 
@@ -35,6 +35,8 @@ object LocalCommands {
         fun isExactly(vararg keys: String) = keys.any { n == normalize(it) }
 
         return when {
+            has("التشغيل التلقائي", "عند فتح الشاشة", "عند فتح القفل") ->
+                if (has("اوقف", "عطل", "الغ", "ايقاف", "عدم")) Kind.AUTOSTART_OFF else Kind.AUTOSTART_ON
             has("خدمة الوصول", "امكانية الوصول", "إمكانية الوصول", "الارسال التلقائي", "الإرسال التلقائي") -> Kind.ACCESSIBILITY
             has("البطارية") -> Kind.BATTERY
             has("الوقت", "الساعة") -> Kind.TIME

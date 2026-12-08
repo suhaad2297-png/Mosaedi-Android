@@ -35,9 +35,7 @@ object ContactResolver {
     }
 
     fun find(context: Context, spokenName: String): Result {
-        val q = LocalCommands.normalize(spokenName)
-        if (q.isEmpty()) return Result.NotFound
-        val qTokens = q.split(" ")
+        if (key(spokenName).isEmpty()) return Result.NotFound
 
         // لكل جهة اتصال: أفضل رقم (نفضّل الجوال) مع درجة تطابق الاسم
         class Candidate(val contact: Contact, val score: Int, val isMobile: Boolean)
@@ -64,7 +62,7 @@ object ContactResolver {
                 val name = c.getString(iName).orEmpty()
                 val number = c.getString(iNum).orEmpty()
                 if (name.isBlank() || number.isBlank()) continue
-                val sc = score(LocalCommands.normalize(name), q, qTokens)
+                val sc = matchScore(name, spokenName)
                 if (sc < MIN_SCORE) continue
                 val isMobile = c.getInt(iType) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
                 val existing = candidates[id]
@@ -82,13 +80,75 @@ object ContactResolver {
         else Result.Ambiguous(best.take(3).map { it.contact.name })
     }
 
-    internal fun score(normalizedName: String, q: String, qTokens: List<String>): Int {
-        if (normalizedName == q) return 100
-        if (normalizedName.startsWith("$q ")) return 90
-        if (normalizedName.contains(q)) return 80
-        val nameTokens = normalizedName.split(" ")
-        if (qTokens.all { it in nameTokens }) return 70
-        return 0
+    // ───────────── المطابقة (دوال نقية قابلة للاختبار) ─────────────
+
+    /** يبقي الحروف والأرقام والمسافات فقط (يزيل الرموز والإيموجي) بعد التطبيع العربي. */
+    internal fun key(s: String): String =
+        LocalCommands.normalize(s).filter { it.isLetterOrDigit() || it == ' ' }
+            .replace(Regex("\\s+"), " ").trim()
+
+    private fun stripAl(t: String): String = if (t.length > 3 && t.startsWith("ال")) t.substring(2) else t
+
+    private val KINSHIP: List<Set<String>> = listOf(
+        setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "ماميتي"),
+        setOf("ابي", "ابوي", "بابا", "الوالد", "والدي", "ابويا", "بابي"),
+        setOf("اخوي", "اخي", "اخويا"),
+        setOf("اختي", "اختى"),
+        setOf("زوجتي", "حرمتي", "مرتي"),
+        setOf("زوجي", "رجلي")
+    )
+
+    private fun queryVariants(spoken: String): List<String> {
+        val q = key(spoken)
+        val out = LinkedHashSet<String>()
+        if (q.isEmpty()) return emptyList()
+        out.add(q)
+        val toks = q.split(" ")
+        val first = toks.first()
+        // «بأحمد» أو «لأحمد»: احذف حرف الجر الملتصق
+        if (first.length > 3 && (first.startsWith("ب") || first.startsWith("ل"))) {
+            out.add((listOf(first.substring(1)) + toks.drop(1)).joinToString(" "))
+        }
+        for (v in out.toList()) for (g in KINSHIP) if (v in g) out.addAll(g)
+        return out.toList()
+    }
+
+    /** درجة تطابق اسم جهة الاتصال مع ما نطقه المستخدم: 0 (لا تطابق) إلى 100 (تطابق تام). */
+    fun matchScore(contactName: String, spoken: String): Int {
+        val name = key(contactName)
+        if (name.isEmpty()) return 0
+        var best = 0
+        for (q in queryVariants(spoken)) best = maxOf(best, scoreOne(name, q))
+        return best
+    }
+
+    private fun scoreOne(name: String, q: String): Int {
+        if (q.length < 2) return 0
+        val nT = name.split(" ").map { stripAl(it) }
+        val qT = q.split(" ").map { stripAl(it) }
+        val nn = nT.joinToString(" ")
+        val qq = qT.joinToString(" ")
+        if (nn == qq) return 100
+        if (nn.startsWith("$qq ")) return 90
+        if (qT.all { it in nT }) return 85
+        if (qq.length >= 3 && nn.contains(qq)) return 70
+        // تقريبي: يعالج أخطاء التعرف على الكلام (مثلًا «احمد» ↔ «أحمد»، «خالد» ↔ «خالدد»)
+        val whole = similarity(nn, qq)
+        val tokenBest = if (qT.size == 1) nT.maxOf { similarity(it, qq) } else 0.0
+        val sim = maxOf(whole, tokenBest)
+        return if (sim >= 0.75) 40 + (sim * 20).toInt() else 0
+    }
+
+    private fun similarity(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+        for (i in 1..a.length) for (j in 1..b.length) {
+            val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+            d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+        }
+        return 1.0 - d[a.length][b.length].toDouble() / maxOf(a.length, b.length)
     }
 
     /** يبحث عن صف بيانات واتساب (مكالمة صوتية) لجهة اتصال معيّنة. */
@@ -113,5 +173,5 @@ object ContactResolver {
         return null
     }
 
-    private const val MIN_SCORE = 70
+    private const val MIN_SCORE = 50
 }

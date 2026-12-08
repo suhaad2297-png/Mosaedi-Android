@@ -1,5 +1,6 @@
 package com.mosaedi.assistant
 
+import android.os.Build
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -45,6 +46,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private lateinit var voice: VoiceController
     private lateinit var tts: TtsController
     private lateinit var recorder: WavRecorder
+    private lateinit var toolbarView: MaterialToolbar
     private lateinit var actions: ActionExecutor
 
     private lateinit var root: View
@@ -95,6 +97,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (!text.isNullOrBlank()) submit(text, fromVoice = true) else setState(AssistantState.IDLE)
     }
 
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     private val actionPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val action = pendingPermissionAction
         pendingPermissionAction = null
@@ -128,6 +132,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         sendButton = findViewById(R.id.sendButton)
 
         val toolbar = findViewById<MaterialToolbar>(R.id.toolbar)
+        toolbarView = toolbar
+        toolbar.title = prefs.assistantName
         toolbar.inflateMenu(R.menu.main_menu)
         toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -161,12 +167,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         loadConversation()
         setState(AssistantState.IDLE)
         handleResultIntent(intent)
+        handleAutoListenIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleResultIntent(intent)
+        handleAutoListenIntent(intent)
     }
 
     /** تعيدنا خدمة الوصول إلى هنا بعد إرسال رسالة واتساب لنخبر المستخدم بالنتيجة. */
@@ -177,8 +185,23 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(getString(R.string.act_wa_sent_confirmed))
     }
 
+    /** يُفتح التطبيق تلقائيًا عند فتح قفل الشاشة: رحّب ثم استمع. */
+    private fun handleAutoListenIntent(i: Intent?) {
+        if (i == null || !i.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) return
+        i.removeExtra(EXTRA_AUTO_LISTEN)
+        if (state != AssistantState.IDLE) return
+        if (prefs.speakReplies) {
+            listenAfterSpeak = true
+            setState(AssistantState.SPEAKING)
+            tts.speak(getString(R.string.auto_greeting, prefs.assistantName), prefs.speechRate, prefs.pitch)
+        } else {
+            requestListening()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        toolbarView.title = prefs.assistantName
         if (prefs.currentConversationId != conversationId) {
             conversationId = prefs.currentConversationId
             loadConversation()
@@ -272,6 +295,22 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 Confirmation.Answer.OTHER -> Unit // أمر جديد: تجاهل الإجراء المعلّق
             }
         }
+
+        // تغيير اسم المساعد بالصوت: «غيّر اسمك إلى سعد»
+        val newName = CommandParser.parseRename(clean)
+        if (newName != null) {
+            prefs.assistantName = newName
+            toolbarView.title = prefs.assistantName
+            localExchange(clean, getString(R.string.renamed, prefs.assistantName))
+            return
+        }
+
+        // اتصال مباشر («اتصل بأحمد») يُفهم محليًا دون الذكاء الاصطناعي
+        val localCall = CommandParser.parseCall(clean)
+        if (localCall != null) {
+            startLocalAction(clean, localCall)
+            return
+        }
         val seq = ++requestSeq
         setState(AssistantState.THINKING)
 
@@ -299,7 +338,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
             if (!Net.isOnline(this)) throw AiException(AiException.Kind.NO_INTERNET, "offline")
             val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
-            val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history)
+            val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history, prefs.assistantName)
             val action = result.action
             if (action != null) {
                 prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked = false)
@@ -366,6 +405,17 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val seq = ++requestSeq
         setState(AssistantState.THINKING)
         executor.execute { prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked) }
+    }
+
+    private fun startLocalAction(userText: String, action: ActionRequest) {
+        val seq = ++requestSeq
+        setState(AssistantState.THINKING)
+        executor.execute {
+            val convId = ensureConversation(userText)
+            val u = db.addMessage(convId, ChatMessage.ROLE_USER, userText)
+            postUi { appendMessage(u) }
+            prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked = false)
+        }
     }
 
     /** يحفظ رسالة المستخدم وردًا محليًا (بدون الذكاء الاصطناعي) ويقرأه. */
@@ -459,11 +509,19 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             if (level >= 0 && scale > 0) getString(R.string.local_battery, level * 100 / scale)
             else getString(R.string.local_battery_unknown)
         }
-        LocalCommands.Kind.GREETING -> getString(R.string.local_greeting)
+        LocalCommands.Kind.GREETING -> getString(R.string.local_greeting, prefs.assistantName)
+        LocalCommands.Kind.AUTOSTART_ON -> enableAutoStart()
+        LocalCommands.Kind.AUTOSTART_OFF -> {
+            prefs.autoStart = false
+            ScreenOnService.stop(this)
+            getString(R.string.autostart_off)
+        }
         LocalCommands.Kind.ACCESSIBILITY -> {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } catch (e: ActivityNotFoundException) { /* تجاهل */ }
+            postUi {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (e: ActivityNotFoundException) { /* تجاهل */ }
+            }
             getString(R.string.local_open_a11y)
         }
     }
@@ -634,8 +692,28 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         runOnUiThread { if (!isFinishing && !isDestroyed) block() }
     }
 
-    private companion object {
-        const val HISTORY_LIMIT = 20
-        const val TITLE_LENGTH = 40
+    /** يفعّل الفتح التلقائي عند فتح القفل. يُستدعى من خيط خلفي، فالأعمال المرئية تُرسل للخيط الرئيسي. */
+    private fun enableAutoStart(): String {
+        prefs.autoStart = true
+        val overlay = ScreenOnService.overlayGranted(this)
+        postUi {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            try { ScreenOnService.start(this) } catch (e: Exception) { /* يظهر الخطأ في الإعدادات */ }
+            if (!overlay) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                } catch (e: ActivityNotFoundException) { /* تجاهل */ }
+            }
+        }
+        return getString(if (overlay) R.string.autostart_on else R.string.autostart_need_overlay)
+    }
+
+    companion object {
+        const val EXTRA_AUTO_LISTEN = "mosaedi_auto_listen"
+        private const val HISTORY_LIMIT = 20
+        private const val TITLE_LENGTH = 40
     }
 }

@@ -1,6 +1,13 @@
 package com.mosaedi.assistant
 
+import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import android.content.Intent
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
@@ -20,6 +27,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
     private lateinit var tts: TtsController
     private lateinit var backendUrl: TextInputEditText
     private lateinit var appToken: TextInputEditText
+    private lateinit var assistantName: TextInputEditText
     private lateinit var testResult: TextView
     private lateinit var voiceStatus: TextView
     private lateinit var rateSeek: SeekBar
@@ -36,6 +44,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
 
         backendUrl = findViewById(R.id.backendUrl)
         appToken = findViewById(R.id.appToken)
+        assistantName = findViewById(R.id.assistantName)
+        assistantName.setText(prefs.assistantName)
         testResult = findViewById(R.id.testAiResult)
         voiceStatus = findViewById(R.id.voiceStatus)
         rateSeek = findViewById(R.id.rateSeek)
@@ -68,6 +78,37 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
             }
         }
         findViewById<Button>(R.id.testAiButton).setOnClickListener { testAi() }
+
+        val autoStartSwitch = findViewById<SwitchMaterial>(R.id.autoStartSwitch)
+        autoStartSwitch.isChecked = prefs.autoStart
+        autoStartSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.autoStart = checked
+            if (checked) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                try { ScreenOnService.start(this) } catch (e: Exception) {
+                    Toast.makeText(this, R.string.autostart_failed, Toast.LENGTH_LONG).show()
+                }
+            } else {
+                ScreenOnService.stop(this)
+            }
+        }
+        findViewById<Button>(R.id.overlayButton).setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (e: ActivityNotFoundException) {
+                Toast.makeText(this, R.string.autostart_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+        findViewById<Button>(R.id.batteryButton).setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (e2: Exception) { /* تجاهل */ }
+            }
+        }
     }
 
     private fun testAi() {
@@ -102,7 +143,10 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
         }
     }
 
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     private fun saveConnection() {
+        prefs.assistantName = assistantName.text?.toString().orEmpty()
         prefs.backendUrl = backendUrl.text?.toString().orEmpty()
         prefs.appToken = appToken.text?.toString().orEmpty()
     }
