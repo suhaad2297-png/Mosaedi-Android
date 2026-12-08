@@ -11,8 +11,8 @@ android {
         applicationId = "com.mosaedi.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         // عنوان الخادم الخلفي الافتراضي (ليس سرًا). مرّره عند البناء:
         //   gradle assembleDebug -PmosaediBackendUrl=https://your-server.example.com
