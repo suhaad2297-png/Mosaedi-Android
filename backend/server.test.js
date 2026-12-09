@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, SYSTEM_PROMPT } = require('./server');
+const { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, cleanHint, SYSTEM_PROMPT } = require('./server');
 
 const SECRET_KEY = 'sk-test-SECRET-KEY-123';
 
@@ -198,7 +198,7 @@ test('transcribe: يرسل multipart إلى Groq ويعيد النص دون تس
   assert.equal(seen.url, '/v1/audio/transcriptions');
   assert.equal(seen.auth, 'Bearer gsk-SECRET');
   assert.ok(seen.ctype.startsWith('multipart/form-data; boundary='));
-  assert.ok(seen.body.includes('name="language"') && seen.body.includes('whisper-large-v3-turbo'));
+  assert.ok(seen.body.includes('name="language"') && seen.body.includes('whisper-large-v3'));
   app.close(); groq.close();
 });
 
@@ -237,4 +237,37 @@ test('الدردشة تمرّر assistantName إلى تعليمات النموذ
   });
   assert.ok(seenSystem.includes('«سعد»'));
   app.close(); upstream.close();
+});
+
+test('cleanHint: ينظّف ويقصّ التلميح', () => {
+  assert.equal(cleanHint('أحمد، خالد <script>'), 'أحمد، خالد script');
+  assert.equal(cleanHint(null), '');
+  assert.equal(cleanHint('س'.repeat(500)).length, 300);
+});
+
+test('transcribe: يمرّر التلميح كـ prompt ويستخدم whisper-large-v3', async () => {
+  let body = '';
+  const groq = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      body = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: 'ok' }));
+    });
+  });
+  const gPort = await listen(groq);
+  const app = createServer({ ...loadConfig({}), appToken: '', groqKey: 'g', groqBase: `http://127.0.0.1:${gPort}` });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe?hint=${encodeURIComponent('خالد، أحمد')}`, { method: 'POST', body: Buffer.alloc(5000, 1) });
+  assert.equal(r.status, 200);
+  assert.ok(body.includes('name="prompt"') && body.includes('خالد، أحمد'));
+  assert.ok(body.includes('whisper-large-v3') && !body.includes('turbo'));
+  app.close(); groq.close();
+});
+
+test('parseModelOutput: play_media مسموح', () => {
+  const out = parseModelOutput('{"say":"سأشغل","action":{"type":"play_media","text":"أم كلثوم"}}');
+  assert.equal(out.action.type, 'play_media');
+  assert.equal(out.action.text, 'أم كلثوم');
 });

@@ -25,6 +25,7 @@ const SYSTEM_PROMPT = [
   '- whatsapp_message: رسالة واتساب (الحقلان contact و text).',
   '- whatsapp_call: مكالمة صوتية عبر واتساب (الحقل contact).',
   '- open_app: فتح تطبيق (الحقل app مثل: إيمو، تيليجرام، يوتيوب).',
+  '- play_media: تشغيل أغنية أو مقطع أو البحث في يوتيوب (الحقل text هو اسم الأغنية أو المطرب أو موضوع البحث).',
   'قواعد: contact هو الاسم أو الرقم كما نطقه المستخدم. text هو نص الرسالة فقط، بصياغة مهذبة وسليمة، دون إضافة ما لم يطلبه المستخدم.',
   'إذا نقص اسم الشخص أو نص الرسالة فاسأل المستخدم سؤالًا قصيرًا بنص عادي بدل JSON.',
   'إذا طلب مكالمة أو رسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق، وقل في say إنك ستفتح التطبيق فقط.',
@@ -35,6 +36,8 @@ const SYSTEM_PROMPT = [
   'المستخدم: أرسل لخالد على واتساب أنني وصلت ← {"say":"سأرسل لخالد على واتساب","action":{"type":"whatsapp_message","contact":"خالد","text":"وصلت"}}',
   'المستخدم: أرسل رسالة لأحمد أنني متأخر ← {"say":"سأرسل رسالة لأحمد","action":{"type":"sms","contact":"أحمد","text":"أنا متأخر"}}',
   'المستخدم: افتح إيمو ← {"say":"سأفتح إيمو","action":{"type":"open_app","app":"إيمو"}}',
+  'المستخدم: شغل لي أغنية لأم كلثوم ← {"say":"سأشغل لك أم كلثوم","action":{"type":"play_media","text":"أم كلثوم"}}',
+  'لا تقل «ليس لدي صلاحية» أبدًا لأي طلب تشغيل أو اتصال أو رسالة؛ أعد JSON والتطبيق هو من يتولى الصلاحيات.',
   'الأسئلة والمحادثة العادية تُجاب بنص عادي وليس JSON.',
 ].join('\n');
 
@@ -50,7 +53,7 @@ function systemPromptFor(name) {
   return SYSTEM_PROMPT.replace('«مساعدي»', '«' + n + '»') + '\nالمستخدم اختار لك الاسم «' + n + '» فنادِ نفسك به إن سُئلت عن اسمك.';
 }
 
-const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app']);
+const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app', 'play_media']);
 
 /** يحوّل مخرجات النموذج إلى {reply, action?}. إن لم تكن JSON صالحًا يعيد النص كما هو. */
 function parseModelOutput(raw) {
@@ -102,7 +105,7 @@ function loadConfig(env = process.env) {
     ...byProvider[provider],
     groqKey: groqKey,
     groqBase: (env.GROQ_BASE_URL || 'https://api.groq.com/openai').replace(/\/+$/, ''),
-    sttModel: env.GROQ_STT_MODEL || 'whisper-large-v3-turbo',
+    sttModel: env.GROQ_STT_MODEL || 'whisper-large-v3',
     maxAudioBytes: Number(env.MAX_AUDIO_BYTES || 4 * 1024 * 1024),
     appToken: env.MOSAEDI_APP_TOKEN || '',
     maxTokens: Number(env.MAX_TOKENS || 700),
@@ -272,9 +275,12 @@ function buildMultipart(fields, file) {
 }
 
 /** تحويل الكلام إلى نص عبر Groq (Whisper). مستقل عن مزوّد الدردشة. */
-async function transcribe(cfg, audio) {
+async function transcribe(cfg, audio, hint) {
+  const fields = { model: cfg.sttModel, language: 'ar', response_format: 'json', temperature: '0' };
+  // تلميح قصير (أسماء وكلمات أوامر) يحسّن دقة كتابة الأسماء العربية
+  if (hint) fields.prompt = hint;
   const mp = buildMultipart(
-    { model: cfg.sttModel, language: 'ar', response_format: 'json', temperature: '0' },
+    fields,
     { name: 'audio.wav', type: 'audio/wav', data: audio }
   );
   const r = await httpPost(
@@ -291,6 +297,12 @@ async function transcribe(cfg, audio) {
   let data;
   try { data = JSON.parse(r.text); } catch (_) { throw new Error('bad stt body'); }
   return String(data.text || '').trim();
+}
+
+/** ينظّف تلميح التعرف على الكلام: حروف وأرقام ومسافات وفواصل فقط، وبطول محدود. */
+function cleanHint(h) {
+  if (typeof h !== 'string') return '';
+  return h.replace(/[^\p{L}\p{N} ،,]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
 function sendJson(res, status, obj) {
@@ -372,7 +384,8 @@ function createServer(cfg = loadConfig()) {
         catch (e) { return sendJson(res, e.status === 413 ? 413 : 400, { error: e.status === 413 ? 'too_large' : 'invalid_audio' }); }
         if (audio.length < 2000) return sendJson(res, 400, { error: 'invalid_audio' });
         try {
-          return sendJson(res, 200, { text: await transcribe(cfg, audio) });
+          const hint = cleanHint(new URL(req.url, 'http://x').searchParams.get('hint'));
+          return sendJson(res, 200, { text: await transcribe(cfg, audio, hint) });
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[stt]', e.message);
@@ -389,7 +402,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, SYSTEM_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, cleanHint, SYSTEM_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
