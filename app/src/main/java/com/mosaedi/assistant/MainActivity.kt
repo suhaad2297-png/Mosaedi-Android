@@ -189,6 +189,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun handleAutoListenIntent(i: Intent?) {
         if (i == null || !i.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) return
         i.removeExtra(EXTRA_AUTO_LISTEN)
+        try { getSystemService(android.app.NotificationManager::class.java).cancel(ScreenOnService.ID_PROMPT) } catch (e: Exception) { /* تجاهل */ }
         if (state != AssistantState.IDLE) return
         if (prefs.speakReplies) {
             listenAfterSpeak = true
@@ -303,6 +304,15 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             toolbarView.title = prefs.assistantName
             localExchange(clean, getString(R.string.renamed, prefs.assistantName))
             return
+        }
+
+        // تشغيل أغنية/يوتيوب يُفهم محليًا (بشرط ألا يكون أمرًا محليًا آخر مثل «شغل المساعد عند فتح الشاشة»)
+        if (LocalCommands.match(clean) == null) {
+            val play = CommandParser.parsePlay(clean)
+            if (play != null) {
+                startLocalAction(clean, play)
+                return
+            }
         }
 
         // اتصال مباشر («اتصل بأحمد») يُفهم محليًا دون الذكاء الاصطناعي
@@ -589,7 +599,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         setState(AssistantState.THINKING)
         executor.execute {
             try {
-                val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav)
+                val hint = buildSttHint()
+                val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint)
                 postUi {
                     if (seq != requestSeq) return@postUi
                     if (text.isBlank()) {
@@ -604,6 +615,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 postUi { if (seq == requestSeq) onSttFailure(AiException.Kind.BAD_RESPONSE) }
             }
         }
+    }
+
+    /** تلميح للتعرف على الكلام: أسماء أشخاص من جهات الاتصال + كلمات الأوامر الشائعة. */
+    private fun buildSttHint(): String {
+        val names = if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
+            ContactResolver.sampleNames(this, 15) else emptyList()
+        val base = "اتصل بـ، أرسل رسالة واتساب إلى، شغّل أغنية، ${prefs.assistantName}"
+        return if (names.isEmpty()) base else base + "، " + names.joinToString("، ")
     }
 
     private fun onSttFailure(kind: AiException.Kind) {

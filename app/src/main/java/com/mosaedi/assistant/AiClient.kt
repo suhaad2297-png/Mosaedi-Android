@@ -89,11 +89,12 @@ object AiClient {
     }
 
     /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. */
-    fun transcribe(baseUrl: String, token: String, wav: ByteArray): String {
+    fun transcribe(baseUrl: String, token: String, wav: ByteArray, hint: String = ""): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL("$base/v1/transcribe").openConnection() as HttpURLConnection).apply {
+            val query = if (hint.isBlank()) "" else "?hint=" + java.net.URLEncoder.encode(hint.take(300), "UTF-8")
+            conn = (URL("$base/v1/transcribe$query").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = CHAT_READ_TIMEOUT_MS

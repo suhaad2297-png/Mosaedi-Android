@@ -23,11 +23,39 @@ class MosaediAccessibilityService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
     private var lastAttempt = 0L
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) instance = null
+        return super.onUnbind(intent)
+    }
+
+    /** يفحص الشاشة كل نصف ثانية: الاعتماد على أحداث النافذة وحدها غير كافٍ لأن واتساب قد يتوقف عن إصدارها. */
+    private val poller = object : Runnable {
+        override fun run() {
+            if (task == null) return
+            attempt()
+            if (task != null) main.postDelayed(this, 500)
+        }
+    }
+
+    fun startPolling() {
+        main.removeCallbacks(poller)
+        main.postDelayed(poller, 700)
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        attempt()
+    }
+
+    private fun attempt() {
         val t = task ?: return
         val now = SystemClock.elapsedRealtime()
         if (now > deadline) { task = null; return }
-        if (now - lastAttempt < 300) return
+        if (now - lastAttempt < 250) return
         lastAttempt = now
 
         val root = rootInActiveWindow ?: return
@@ -82,6 +110,8 @@ class MosaediAccessibilityService : AccessibilityService() {
         const val EXTRA_RESULT = "mosaedi_result"
         const val RESULT_SENT = "wa_sent"
 
+        @Volatile var instance: MosaediAccessibilityService? = null
+            private set
         @Volatile private var task: Task? = null
         @Volatile private var deadline = 0L
 
@@ -92,13 +122,21 @@ class MosaediAccessibilityService : AccessibilityService() {
         fun expect(t: Task, timeoutMs: Long = 20_000L) {
             task = t
             deadline = SystemClock.elapsedRealtime() + timeoutMs
+            instance?.startPolling()
         }
+
+        /** هل الخدمة تعمل الآن فعلًا (متصلة بالنظام)؟ */
+        fun isConnected(): Boolean = instance != null
 
         fun isEnabled(context: Context): Boolean {
             val setting = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
                 ?: return false
-            val name = ComponentName(context, MosaediAccessibilityService::class.java).flattenToString()
-            return setting.split(':').any { it.equals(name, ignoreCase = true) }
+            val me = ComponentName(context, MosaediAccessibilityService::class.java)
+            // النظام قد يخزّن الاسم مختصرًا («pkg/.Cls») أو كاملًا؛ نقارن المكوّنات لا النصوص
+            return setting.split(':').any { entry ->
+                val c = ComponentName.unflattenFromString(entry.trim())
+                c != null && c == me
+            } || isConnected()
         }
     }
 }

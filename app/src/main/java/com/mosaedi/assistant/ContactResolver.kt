@@ -136,7 +136,93 @@ object ContactResolver {
         val whole = similarity(nn, qq)
         val tokenBest = if (qT.size == 1) nT.maxOf { similarity(it, qq) } else 0.0
         val sim = maxOf(whole, tokenBest)
-        return if (sim >= 0.75) 40 + (sim * 20).toInt() else 0
+        if (sim >= 0.75) return 40 + (sim * 20).toInt()
+        // عبر الأبجديات: «أحمد» ↔ «Ahmed» (كثيرون يحفظون الأسماء بالإنجليزية)
+        return skeletonScore(nT, qT)
+    }
+
+    private val AR_MAP = mapOf(
+        'ب' to 'b', 'ت' to 't', 'ث' to 'T', 'ج' to 'j', 'ح' to 'h', 'خ' to 'x', 'د' to 'd', 'ذ' to 'T',
+        'ر' to 'r', 'ز' to 'z', 'س' to 's', 'ش' to 'S', 'ص' to 's', 'ض' to 'd', 'ط' to 't', 'ظ' to 'z',
+        'غ' to 'g', 'ف' to 'f', 'ق' to 'q', 'ك' to 'k', 'ل' to 'l', 'م' to 'm', 'ن' to 'n', 'ه' to 'h'
+    )
+    private val LAT_MAP = mapOf(
+        'b' to 'b', 'c' to 'k', 'd' to 'd', 'f' to 'f', 'g' to 'g', 'h' to 'h', 'j' to 'j', 'k' to 'k',
+        'l' to 'l', 'm' to 'm', 'n' to 'n', 'p' to 'b', 'q' to 'q', 'r' to 'r', 's' to 's', 't' to 't',
+        'v' to 'f', 'x' to 'x', 'z' to 'z'
+    )
+
+    /** هيكل الحروف الساكنة للكلمة (عربي أو لاتيني) مع إسقاط الحركات وحروف العلة. */
+    internal fun skeletonWord(word: String): String {
+        val w = word.lowercase(java.util.Locale.ROOT)
+        val out = StringBuilder()
+        var i = 0
+        while (i < w.length) {
+            val ch = w[i]
+            val two = if (i + 1 < w.length) w.substring(i, i + 2) else ""
+            var consumed = 1
+            var emit: Char? = null
+            when {
+                AR_MAP.containsKey(ch) -> emit = AR_MAP[ch]
+                ch == 'و' || ch == 'ي' -> if (i == 0) emit = if (ch == 'و') 'w' else 'y'
+                two == "kh" -> { emit = 'x'; consumed = 2 }
+                two == "sh" -> { emit = 'S'; consumed = 2 }
+                two == "th" || two == "dh" -> { emit = 'T'; consumed = 2 }
+                two == "gh" -> { emit = 'g'; consumed = 2 }
+                LAT_MAP.containsKey(ch) -> emit = LAT_MAP[ch]
+                ch == 'w' || ch == 'y' -> if (i == 0) emit = ch
+            }
+            if (emit != null && (out.isEmpty() || out[out.length - 1] != emit)) out.append(emit)
+            i += consumed
+        }
+        return out.toString()
+    }
+
+    private fun skeletonVariants(tokens: List<String>): List<String> {
+        val sk = tokens.map { skeletonWord(it) }.filter { it.isNotEmpty() }
+        if (sk.isEmpty()) return emptyList()
+        val full = sk.joinToString("")
+        // «ة» تُكتب «ه» بعد التطبيع وهي في الإنجليزية حرف علة: «نورة» ↔ Noura
+        val noTrailingH = if (full.length > 2 && full.endsWith("h")) full.dropLast(1) else full
+        return listOf(full, noTrailingH).distinct()
+    }
+
+    private fun skeletonScore(nameTokens: List<String>, queryTokens: List<String>): Int {
+        val q = skeletonVariants(queryTokens)
+        if (q.isEmpty()) return 0
+        // الاسم كاملًا، أو أي كلمة منه إذا كان المنطوق كلمة واحدة
+        val names = ArrayList<List<String>>()
+        names.add(skeletonVariants(nameTokens))
+        if (queryTokens.size == 1) for (t in nameTokens) names.add(skeletonVariants(listOf(t)))
+        var best = 0.0
+        for (n in names) for (a in n) for (b in q) {
+            if (a.length < 2 || b.length < 2) continue
+            best = maxOf(best, similarity(a, b))
+        }
+        return if (best >= 0.8) 50 + ((best - 0.8) * 50).toInt() else 0
+    }
+
+    /** أسماء من جهات الاتصال تُرسل كتلميح للتعرف على الكلام فيكتب الأسماء بشكل أدق. */
+    fun sampleNames(context: Context, limit: Int = 25): List<String> {
+        val cursor = try {
+            context.contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(ContactsContract.Contacts.DISPLAY_NAME, ContactsContract.Contacts.TIMES_CONTACTED),
+                "${ContactsContract.Contacts.HAS_PHONE_NUMBER}=1", null,
+                "${ContactsContract.Contacts.TIMES_CONTACTED} DESC"
+            )
+        } catch (e: Exception) {
+            null
+        } ?: return emptyList()
+        val out = ArrayList<String>()
+        cursor.use { c ->
+            while (c.moveToNext() && out.size < limit) {
+                val n = c.getString(0).orEmpty().filter { it.isLetter() || it == ' ' }.trim()
+                // الأسماء العربية فقط: تساعد Whisper على كتابتها
+                if (n.length in 2..20 && n.any { it in '\u0600'..'\u06FF' }) out.add(n)
+            }
+        }
+        return out
     }
 
     private fun similarity(a: String, b: String): Double {

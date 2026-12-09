@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.KeyguardManager
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -37,16 +38,31 @@ class ScreenOnService : Service() {
         }
         val r = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == Intent.ACTION_USER_PRESENT) onUnlocked()
+                lastEventAt = System.currentTimeMillis()
+                lastEventName = intent.action ?: ""
+                when (intent.action) {
+                    Intent.ACTION_USER_PRESENT -> onUnlocked()
+                    // أجهزة بلا قفل (أو بقفل «تمرير») قد لا ترسل USER_PRESENT: نتصرف عند إضاءة الشاشة إن لم تكن مقفلة
+                    Intent.ACTION_SCREEN_ON -> {
+                        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                        if (km != null && !km.isKeyguardLocked) onUnlocked()
+                    }
+                }
             }
         }
         receiver = r
-        ContextCompat.registerReceiver(this, r, IntentFilter(Intent.ACTION_USER_PRESENT), ContextCompat.RECEIVER_NOT_EXPORTED)
+        running = true
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        ContextCompat.registerReceiver(this, r, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
+        running = false
         receiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { /* تجاهل */ } }
         receiver = null
         super.onDestroy()
@@ -59,15 +75,26 @@ class ScreenOnService : Service() {
 
     private fun onUnlocked() {
         if (!Prefs(this).autoStart) return
+        val now = System.currentTimeMillis()
+        if (now - lastTriggerAt < 4_000) return // فتح القفل قد يُرسل حدثين متتاليين
+        lastTriggerAt = now
         val intent = openIntent()
-        // الطريقة المباشرة: مسموحة عند منح إذن «العرض فوق التطبيقات»
-        if (Settings.canDrawOverlays(this)) {
-            try {
-                startActivity(intent)
-                return
-            } catch (e: Exception) { /* ننتقل إلى الإشعار */ }
+
+        // الإشعار دائمًا (احتياط): يلتقطه قارئ الشاشة ويظهر بملء الشاشة عند السماح، ويُلغى إذا فتح التطبيق وحده
+        postPrompt(intent)
+
+        // 1) عبر خدمة الوصول إن كانت متصلة (مسموح لها بفتح الشاشات)
+        val a11y = MosaediAccessibilityService.instance
+        if (a11y != null) {
+            try { a11y.startActivity(intent); return } catch (e: Exception) { /* التالي */ }
         }
-        // احتياطي: إشعار بملء الشاشة (قد يحتاج المستخدم لمسه)
+        // 2) مباشرة إن مُنح إذن «العرض فوق التطبيقات»
+        if (Settings.canDrawOverlays(this)) {
+            try { startActivity(intent) } catch (e: Exception) { /* يبقى الإشعار */ }
+        }
+    }
+
+    private fun postPrompt(intent: Intent) {
         val pi = PendingIntent.getActivity(this, 2, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(this, CH_PROMPT)
             .setSmallIcon(R.drawable.ic_mic)
@@ -76,6 +103,7 @@ class ScreenOnService : Service() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setAutoCancel(true)
+            .setTimeoutAfter(15_000)
             .setContentIntent(pi)
             .setFullScreenIntent(pi, true)
             .build()
@@ -113,7 +141,15 @@ class ScreenOnService : Service() {
         private const val CH_ONGOING = "mosaedi_ongoing"
         private const val CH_PROMPT = "mosaedi_prompt"
         private const val ID_ONGOING = 41
-        private const val ID_PROMPT = 42
+        const val ID_PROMPT = 42
+
+        @Volatile var running = false
+            private set
+        @Volatile var lastEventAt = 0L
+            private set
+        @Volatile var lastEventName = ""
+            private set
+        @Volatile private var lastTriggerAt = 0L
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, ScreenOnService::class.java))

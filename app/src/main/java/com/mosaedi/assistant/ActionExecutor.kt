@@ -30,6 +30,10 @@ class ActionExecutor(private val context: Context) {
 
     /** يعمل على خيط خلفي (يقرأ جهات الاتصال). */
     fun prepare(action: ActionRequest): Prepared {
+        if (action.type == TYPE_PLAY_MEDIA) {
+            if (action.text.isBlank()) return Prepared.Failed(context.getString(R.string.act_no_media))
+            return Prepared.Ready(Plan(action, null, ""))
+        }
         if (action.type == TYPE_OPEN_APP) {
             if (action.app.isBlank()) return Prepared.Failed(context.getString(R.string.act_no_app))
             return Prepared.Ready(Plan(action, null, ""))
@@ -75,6 +79,7 @@ class ActionExecutor(private val context: Context) {
     fun execute(plan: Plan): Outcome = try {
         when (plan.action.type) {
             TYPE_OPEN_APP -> openApp(plan.action.app)
+            TYPE_PLAY_MEDIA -> playMedia(plan.action.text)
             TYPE_CALL -> call(plan.contact!!)
             TYPE_SMS -> sms(plan.contact!!, plan.action.text)
             TYPE_WA_MESSAGE -> whatsappMessage(plan.contact!!, plan.action.text)
@@ -162,6 +167,29 @@ class ActionExecutor(private val context: Context) {
         )
     }
 
+    /** يشغّل أغنية/مقطعًا: تطبيق الموسيقى الافتراضي أولًا، ثم نتائج يوتيوب (تطبيق أو متصفح). */
+    private fun playMedia(query: String): Outcome {
+        val q = query.trim()
+        // 1) تشغيل مباشر عبر تطبيق موسيقى يدعم البحث الصوتي
+        try {
+            val play = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                .putExtra(android.app.SearchManager.QUERY, q)
+                .putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            start(play)
+            return Outcome(context.getString(R.string.act_playing, q))
+        } catch (e: android.content.ActivityNotFoundException) {
+            // ننتقل إلى يوتيوب
+        }
+        // 2) نتائج بحث يوتيوب في تطبيق يوتيوب إن وُجد، وإلا في المتصفح
+        val url = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
+        try {
+            start(Intent(Intent.ACTION_VIEW, url).setPackage("com.google.android.youtube"))
+        } catch (e: android.content.ActivityNotFoundException) {
+            start(Intent(Intent.ACTION_VIEW, url))
+        }
+        return Outcome(context.getString(R.string.act_youtube_results, q))
+    }
+
     private fun openApp(name: String): Outcome {
         val intent = findAppIntent(name) ?: return Outcome(context.getString(R.string.act_app_not_found, name), false)
         start(intent)
@@ -214,6 +242,7 @@ class ActionExecutor(private val context: Context) {
         const val TYPE_WA_MESSAGE = "whatsapp_message"
         const val TYPE_WA_CALL = "whatsapp_call"
         const val TYPE_OPEN_APP = "open_app"
+        const val TYPE_PLAY_MEDIA = "play_media"
         private val CONTACT_TYPES = setOf(TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL)
 
         private val ALIASES = linkedMapOf(

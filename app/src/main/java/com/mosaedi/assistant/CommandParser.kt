@@ -34,6 +34,27 @@ object CommandParser {
         )
     }
 
+    private val playTriggers = setOf("شغل", "شغلي", "شغلني", "شغله", "شغلها", "ابحث", "دور")
+    private val playNoise = setOf(
+        "لي", "لنا", "اغنيه", "الاغنيه", "اغنية", "فيديو", "مقطع", "اغاني", "اغنيتي", "موسيقى", "الموسيقى",
+        "من", "في", "على", "عن", "ب", "يوتيوب", "اليوتيوب", "youtube", "قناه", "ال"
+    )
+
+    /** «شغل لي أغنية X» / «ابحث في يوتيوب عن X» → تشغيل/بحث في يوتيوب. */
+    fun parsePlay(input: String): ActionRequest? {
+        val words = LocalCommands.normalize(input).split(" ").filter { it.isNotEmpty() }
+        if (words.size < 2 || words.size > 12) return null
+        val idx = words.indexOfFirst { it in playTriggers }
+        if (idx < 0 || idx > 1) return null
+        val mentionsYoutube = words.any { it == "يوتيوب" || it == "اليوتيوب" || it == "youtube" }
+        // «ابحث/دور» لا تعني تشغيلًا إلا مع يوتيوب (وإلا فهي بحث عام أو عن جهة اتصال)
+        if (words[idx] == "ابحث" || words[idx] == "دور") { if (!mentionsYoutube) return null }
+        val rest = words.drop(idx + 1).filter { it !in playNoise }
+        val query = rest.joinToString(" ").trim()
+        if (query.length < 2) return null
+        return ActionRequest(type = ActionExecutor.TYPE_PLAY_MEDIA, contact = "", text = query, app = "")
+    }
+
     private val renamePrefixes = listOf(
         "غير اسمك الى", "غير اسمك ل", "غير اسمك", "غير اسمك لي",
         "اسمك الجديد", "اسمك من الان", "اسمك صار", "سمي نفسك", "خل اسمك", "ناديك"

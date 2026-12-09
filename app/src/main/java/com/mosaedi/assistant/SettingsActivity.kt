@@ -28,6 +28,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
     private lateinit var backendUrl: TextInputEditText
     private lateinit var appToken: TextInputEditText
     private lateinit var assistantName: TextInputEditText
+    private lateinit var autoStatus: TextView
     private lateinit var testResult: TextView
     private lateinit var voiceStatus: TextView
     private lateinit var rateSeek: SeekBar
@@ -45,6 +46,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
         backendUrl = findViewById(R.id.backendUrl)
         appToken = findViewById(R.id.appToken)
         assistantName = findViewById(R.id.assistantName)
+        autoStatus = findViewById(R.id.autoStatus)
         assistantName.setText(prefs.assistantName)
         testResult = findViewById(R.id.testAiResult)
         voiceStatus = findViewById(R.id.voiceStatus)
@@ -173,6 +175,27 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
 
     override fun onSpeakStart() {}
     override fun onSpeakDone() {}
+
+    override fun onResume() {
+        super.onResume()
+        refreshAutoStatus()
+    }
+
+    private fun yesNo(b: Boolean) = getString(if (b) R.string.status_yes else R.string.status_no)
+
+    /** يعرض حالة كل شرط يلزم للتشغيل في الخلفية، ليعرف المستخدم (وقارئ الشاشة) ما الناقص. */
+    private fun refreshAutoStatus() {
+        val last = ScreenOnService.lastEventAt
+        val lastText = if (last == 0L) getString(R.string.status_none)
+            else getString(R.string.status_seconds_ago, (System.currentTimeMillis() - last) / 1000)
+        autoStatus.text = getString(
+            R.string.status_report,
+            yesNo(prefs.autoStart), yesNo(ScreenOnService.running),
+            yesNo(ScreenOnService.overlayGranted(this)),
+            yesNo(MosaediAccessibilityService.isEnabled(this)),
+            lastText
+        )
+    }
 
     override fun onPause() {
         saveConnection()

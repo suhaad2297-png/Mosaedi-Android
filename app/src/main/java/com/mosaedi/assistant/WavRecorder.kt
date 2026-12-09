@@ -51,16 +51,18 @@ class WavRecorder(private val callback: Callback) {
     private fun record() {
         val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (minBuf <= 0) { finish(null, false); return }
-        val rec: AudioRecord? = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, RATE)
-            )
-        } catch (e: Exception) {
-            null
+        // VOICE_RECOGNITION يعطي صوتًا أنسب للتعرف على الكلام من MIC العادي؛ ونرجع إلى MIC إن لم يتوفر
+        var rec: AudioRecord? = null
+        for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+            val candidate: AudioRecord? = try {
+                AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, RATE * 2))
+            } catch (e: Exception) {
+                null
+            }
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
+            candidate?.release()
         }
-        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec?.release()
+        if (rec == null) {
             finish(null, false)
             return
         }
@@ -92,7 +94,7 @@ class WavRecorder(private val callback: Callback) {
                 if (chunks <= CALIBRATION_CHUNKS) {
                     noise = maxOf(noise, rms)
                 } else {
-                    val threshold = maxOf(MIN_THRESHOLD, noise * 2.5)
+                    val threshold = maxOf(MIN_THRESHOLD, noise * 2.2)
                     if (rms > threshold) {
                         heard = true
                         silentChunks = 0
@@ -119,7 +121,7 @@ class WavRecorder(private val callback: Callback) {
             return
         }
         if (!ok || pcm.size() == 0) { finish(null, false); return }
-        finish(wrapWav(pcm.toByteArray()), heard || manualStopWithAudio)
+        finish(wrapWav(normalizeGain(pcm.toByteArray())), heard || manualStopWithAudio)
     }
 
     private fun finish(wav: ByteArray?, heard: Boolean) {
@@ -127,6 +129,31 @@ class WavRecorder(private val callback: Callback) {
             thread = null
             if (!cancelled) callback.onRecordingFinished(wav, heard)
         }
+    }
+
+    /** يرفع صوتًا خافتًا (ميكروفون تابلت بعيد مثلًا) إلى مستوى مناسب للتعرف على الكلام. */
+    private fun normalizeGain(pcm: ByteArray): ByteArray {
+        var peak = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+            val a = if (v < 0) -v else v
+            if (a > peak) peak = a
+            i += 2
+        }
+        if (peak < 200) return pcm // ضجيج فقط
+        val gain = minOf(TARGET_PEAK.toDouble() / peak, MAX_GAIN)
+        if (gain <= 1.05) return pcm
+        val out = ByteArray(pcm.size)
+        i = 0
+        while (i + 1 < pcm.size) {
+            val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+            val s = (v * gain).toInt().coerceIn(-32768, 32767)
+            out[i] = (s and 0xFF).toByte()
+            out[i + 1] = ((s shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
     }
 
     private fun wrapWav(pcm: ByteArray): ByteArray {
@@ -153,9 +180,11 @@ class WavRecorder(private val callback: Callback) {
     private companion object {
         const val RATE = 16_000
         const val CALIBRATION_CHUNKS = 3          // أول 300ms لقياس ضجيج الغرفة
-        const val MIN_THRESHOLD = 600.0
-        const val SILENCE_CHUNKS_TO_STOP = 15     // 1.5 ثانية صمت بعد الكلام
-        const val NO_SPEECH_TIMEOUT_MS = 8_000L
-        const val MAX_MS = 20_000L
+        const val MIN_THRESHOLD = 300.0
+        const val TARGET_PEAK = 22_000
+        const val MAX_GAIN = 8.0
+        const val SILENCE_CHUNKS_TO_STOP = 20     // ثانيتان من الصمت بعد الكلام
+        const val NO_SPEECH_TIMEOUT_MS = 10_000L
+        const val MAX_MS = 25_000L
     }
 }
