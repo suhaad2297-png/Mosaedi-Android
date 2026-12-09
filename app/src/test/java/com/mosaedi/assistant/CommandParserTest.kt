@@ -29,6 +29,18 @@ class CommandParserTest {
         assertNull(CommandParser.parseCall("اتصل"))
     }
 
+    @Test fun playMusic() {
+        val a = CommandParser.parsePlay("شغل لي أغنية لأم كلثوم")
+        assertEquals("play_media", a?.type)
+        assertEquals("لام كلثوم", a?.text)
+        assertEquals("play_media", CommandParser.parsePlay("ابحث في اليوتيوب عن القرآن الكريم")?.type)
+    }
+
+    @Test fun searchWithoutYoutubeIsNotPlay() {
+        assertNull(CommandParser.parsePlay("ابحث عن جهة اتصال أحمد"))
+        assertNull(CommandParser.parsePlay("كم الساعة"))
+    }
+
     @Test fun rename() {
         assertEquals("سعد", CommandParser.parseRename("غيّر اسمك إلى سعد"))
         assertEquals("أبو ناصر", CommandParser.parseRename("سمّي نفسك أبو ناصر"))
@@ -58,6 +70,18 @@ class ContactMatchTest {
     @Test fun fuzzyIsAcceptedButBelowExact() {
         val s = ContactResolver.matchScore("خالد", "خالدد")
         assertTrue(s in 50..69)
+    }
+
+    @Test fun crossScriptArabicToLatin() {
+        assertTrue(ContactResolver.matchScore("Ahmed Alali", "أحمد") >= 50)
+        assertTrue(ContactResolver.matchScore("Khalid", "خالد") >= 50)
+        assertTrue(ContactResolver.matchScore("Mohammed", "محمد") >= 50)
+        assertTrue(ContactResolver.matchScore("Noura", "نورة") >= 50)
+    }
+
+    @Test fun crossScriptDoesNotConfuseDifferentNames() {
+        assertEquals(0, ContactResolver.matchScore("Khalid", "فهد"))
+        assertEquals(0, ContactResolver.matchScore("Salman", "فهد"))
     }
 
     @Test fun unrelatedIsZero() {
