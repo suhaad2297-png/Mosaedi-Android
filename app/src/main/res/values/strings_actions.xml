@@ -62,4 +62,14 @@
     <string name="screenon_prompt_text">اضغط للبدء.</string>
     <string name="screenon_channel_ongoing">الخدمة الخلفية</string>
     <string name="screenon_channel_prompt">تنبيه بدء الاستماع</string>
+
+    <string name="act_no_media">ماذا تريد أن أشغّل؟</string>
+    <string name="act_playing">جارٍ تشغيل %1$s.</string>
+    <string name="act_youtube_results">فتحت نتائج %1$s في يوتيوب. اختر المقطع الأول من الشاشة.</string>
+
+    <string name="status_yes">نعم</string>
+    <string name="status_no">لا</string>
+    <string name="status_none">لم يُلتقط بعد</string>
+    <string name="status_seconds_ago">قبل %1$d ثانية</string>
+    <string name="status_report">الفتح التلقائي مفعّل: %1$s\nالخدمة الخلفية تعمل: %2$s\nالظهور فوق التطبيقات: %3$s\nخدمة الوصول (لإرسال واتساب): %4$s\nآخر حدث لقفل الشاشة: %5$s</string>
 </resources>
