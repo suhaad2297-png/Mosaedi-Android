@@ -45,4 +45,17 @@ class AiClientTest {
         assertEquals(AiException.Kind.TIMEOUT, AiClient.statusError(504).kind)
         assertEquals(AiException.Kind.SERVER, AiClient.statusError(500).kind)
     }
+
+    @Test fun parseResultWithAction() {
+        val r = AiClient.parseResult("""{"reply":"سأتصل بأمي","action":{"type":"call","contact":"أمي"}}""")
+        assertEquals("سأتصل بأمي", r.reply)
+        assertEquals("call", r.action?.type)
+        assertEquals("أمي", r.action?.contact)
+    }
+
+    @Test fun parseResultWithoutAction() {
+        val r = AiClient.parseResult("""{"reply":"مرحبا"}""")
+        assertEquals("مرحبا", r.reply)
+        assertNull(r.action)
+    }
 }

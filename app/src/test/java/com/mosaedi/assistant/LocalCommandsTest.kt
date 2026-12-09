@@ -41,4 +41,13 @@ class LocalCommandsTest {
         assertEquals("الساعه", LocalCommands.normalize("الساعة"))
         assertEquals("اهلا", LocalCommands.normalize("أهلاً".replace("ً", "")))
     }
+
+    @Test fun accessibilityCommand() {
+        assertEquals(LocalCommands.Kind.ACCESSIBILITY, LocalCommands.match("افتح إعدادات خدمة الوصول"))
+    }
+
+    @Test fun autoStartCommands() {
+        assertEquals(LocalCommands.Kind.AUTOSTART_ON, LocalCommands.match("شغل المساعد عند فتح الشاشة"))
+        assertEquals(LocalCommands.Kind.AUTOSTART_OFF, LocalCommands.match("أوقف التشغيل التلقائي"))
+    }
 }
