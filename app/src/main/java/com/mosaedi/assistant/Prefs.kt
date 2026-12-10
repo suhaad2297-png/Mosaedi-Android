@@ -35,9 +35,9 @@ class Prefs(context: Context) {
         get() = sp.getString(K_NAME, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_NAME
         set(v) = sp.edit().putString(K_NAME, v.trim().take(MAX_NAME_LENGTH).ifEmpty { DEFAULT_NAME }).apply()
 
-    /** تشغيل المساعد تلقائيًا (استماع) عند فتح قفل الشاشة. */
+    /** تشغيل المساعد تلقائيًا (استماع) عند فتح قفل الشاشة. الافتراضي: مفعّل، ويُطفأ بأمر صوتي أو من الإعدادات. */
     var autoStart: Boolean
-        get() = sp.getBoolean(K_AUTOSTART, false)
+        get() = sp.getBoolean(K_AUTOSTART, true) // يعمل دائمًا حتى يطفئه المستخدم
         set(v) = sp.edit().putBoolean(K_AUTOSTART, v).apply()
 
     var currentConversationId: Long
