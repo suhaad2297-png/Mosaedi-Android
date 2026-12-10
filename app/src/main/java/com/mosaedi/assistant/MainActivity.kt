@@ -100,6 +100,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    private val startupPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+
     private val actionPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val action = pendingPermissionAction
         pendingPermissionAction = null
@@ -172,13 +174,25 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         ensureBackgroundService()
     }
 
+    /** مرة واحدة عند أول تشغيل: اطلب كل الأذونات دفعة واحدة (جهات الاتصال، الاتصال، الرسائل، الإشعارات)
+     *  حتى لا يُفاجأ المستخدم الكفيف بنافذة إذن في منتصف أمر صوتي. */
+    private fun requestStartupPermissions() {
+        val flags = getSharedPreferences("mosaedi_flags", MODE_PRIVATE)
+        if (flags.getBoolean("asked_permissions", false)) return
+        val wanted = ArrayList<String>()
+        wanted.add(Manifest.permission.READ_CONTACTS)
+        wanted.add(Manifest.permission.CALL_PHONE)
+        wanted.add(Manifest.permission.SEND_SMS)
+        if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = wanted.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        flags.edit().putBoolean("asked_permissions", true).apply()
+        if (missing.isNotEmpty()) startupPermissions.launch(missing.toTypedArray())
+    }
+
     /** الخدمة الخلفية تعمل دائمًا حتى يطفئها المستخدم (بأمر صوتي أو من الإعدادات). */
     private fun ensureBackgroundService() {
+        requestStartupPermissions()
         if (!prefs.autoStart) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         try { ScreenOnService.start(this) } catch (e: Exception) { /* يظهر السبب في شاشة الإعدادات */ }
     }
 
