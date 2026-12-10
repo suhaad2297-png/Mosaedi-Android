@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
@@ -98,6 +99,34 @@ class MosaediAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    // ───────────── استدعاء المساعد بزري الصوت ─────────────
+
+    private var volUpDown = false
+    private var volDownDown = false
+    private var comboRunnable: Runnable? = null
+
+    /** اضغط زري الصوت (رفع + خفض) معًا لمدة ثانية لاستدعاء المساعد في أي وقت. لا نستهلك الحدث فيبقى الصوت يعمل كالمعتاد. */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        val down = event.action == KeyEvent.ACTION_DOWN
+        if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDown = down else volDownDown = down
+        if (volUpDown && volDownDown) {
+            if (comboRunnable == null) {
+                val r = Runnable {
+                    comboRunnable = null
+                    if (volUpDown && volDownDown) ScreenOnService.trigger(this, force = true)
+                }
+                comboRunnable = r
+                main.postDelayed(r, 1_000)
+            }
+        } else {
+            comboRunnable?.let { main.removeCallbacks(it) }
+            comboRunnable = null
+        }
+        return false
+    }
 
     private fun attempt() {
         val t = task ?: return
