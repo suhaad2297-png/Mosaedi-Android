@@ -75,6 +75,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private var listenAfterSpeak = false
     private var usingRecorder = false
     private var serverSttOk = true
+    private var noSpeechRetries = 0
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -168,6 +169,17 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         setState(AssistantState.IDLE)
         handleResultIntent(intent)
         handleAutoListenIntent(intent)
+        ensureBackgroundService()
+    }
+
+    /** الخدمة الخلفية تعمل دائمًا حتى يطفئها المستخدم (بأمر صوتي أو من الإعدادات). */
+    private fun ensureBackgroundService() {
+        if (!prefs.autoStart) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        try { ScreenOnService.start(this) } catch (e: Exception) { /* يظهر السبب في شاشة الإعدادات */ }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -183,6 +195,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val r = i.getStringExtra(MosaediAccessibilityService.EXTRA_RESULT) ?: return
         i.removeExtra(MosaediAccessibilityService.EXTRA_RESULT)
         if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(getString(R.string.act_wa_sent_confirmed))
+        if (r == MosaediAccessibilityService.RESULT_LISTEN && state == AssistantState.IDLE) requestListening()
     }
 
     /** يُفتح التطبيق تلقائيًا عند فتح قفل الشاشة: رحّب ثم استمع. */
@@ -295,6 +308,15 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 }
                 Confirmation.Answer.OTHER -> Unit // أمر جديد: تجاهل الإجراء المعلّق
             }
+        }
+
+        noSpeechRetries = 0
+
+        // التحكم بالجهاز: «ارجع»، «اقرأ الشاشة»، «اضغط على موافق»، «اكتب هنا ...»
+        val device = CommandParser.parseDevice(clean)
+        if (device != null) {
+            runDeviceCommand(clean, device)
+            return
         }
 
         // تغيير اسم المساعد بالصوت: «غيّر اسمك إلى سعد»
@@ -415,6 +437,57 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val seq = ++requestSeq
         setState(AssistantState.THINKING)
         executor.execute { prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked) }
+    }
+
+    private fun runDeviceCommand(userText: String, cmd: CommandParser.DeviceCommand) {
+        val svc = MosaediAccessibilityService.instance
+        if (svc == null) {
+            localExchange(userText, getString(R.string.dev_need_service))
+            postUi {
+                try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: ActivityNotFoundException) { /* تجاهل */ }
+            }
+            return
+        }
+        requestSeq++
+        setState(AssistantState.IDLE)
+        executor.execute {
+            val convId = ensureConversation(userText)
+            val u = db.addMessage(convId, ChatMessage.ROLE_USER, userText)
+            postUi { appendMessage(u) }
+        }
+        // اخفِ المساعد ليظهر التطبيق الذي كان خلفه، ثم نفّذ الأمر عليه؛ الخدمة تنطق النتيجة وتعيد المساعد للاستماع
+        uiHandler.postDelayed({
+            moveTaskToBack(true)
+            uiHandler.postDelayed({ svc.runDevice(cmd.kind, cmd.arg) }, 900)
+        }, 200)
+    }
+
+    private val hallucinations = listOf(
+        "اشتركوا في القناة", "اشترك في القناة", "شكرا للمشاهدة", "شكرا لمشاهدتكم",
+        "ترجمة نانسي قنقر", "لا تنسوا الاشتراك", "تابعونا", "موسيقى"
+    ).map { LocalCommands.normalize(it) }
+
+    /** Whisper يختلق أحيانًا جملًا مألوفة من الضجيج؛ نتجاهلها. */
+    private fun isHallucination(text: String): Boolean {
+        val n = LocalCommands.normalize(text)
+        return n.isEmpty() || hallucinations.any { n == it || (it.contains(" ") && n.contains(it)) }
+    }
+
+    /** لم نسمع أو لم نفهم: انطق ذلك ثم استمع من جديد (مرتين على الأكثر حتى لا تُستنزف البطارية والحصة). */
+    private fun retryListening(message: String) {
+        noSpeechRetries++
+        if (noSpeechRetries > MAX_SILENT_RETRIES) {
+            noSpeechRetries = 0
+            showError(message, getString(R.string.mic_start)) { requestListening() }
+            return
+        }
+        if (prefs.speakReplies) {
+            listenAfterSpeak = true
+            setState(AssistantState.SPEAKING)
+            tts.speak(message, prefs.speechRate, prefs.pitch)
+        } else {
+            requestListening()
+        }
     }
 
     private fun startLocalAction(userText: String, action: ActionRequest) {
@@ -592,7 +665,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             return
         }
         if (!heardSpeech) {
-            showError(getString(R.string.err_speech_timeout), getString(R.string.mic_start)) { requestListening() }
+            retryListening(getString(R.string.err_didnt_hear))
             return
         }
         val seq = ++requestSeq
@@ -603,8 +676,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint)
                 postUi {
                     if (seq != requestSeq) return@postUi
-                    if (text.isBlank()) {
-                        showError(getString(R.string.err_no_match), getString(R.string.mic_start)) { requestListening() }
+                    if (text.isBlank() || isHallucination(text)) {
+                        retryListening(getString(R.string.err_didnt_understand))
                     } else {
                         submit(text, fromVoice = true)
                     }
@@ -732,6 +805,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     companion object {
         const val EXTRA_AUTO_LISTEN = "mosaedi_auto_listen"
+        private const val MAX_SILENT_RETRIES = 2
         private const val HISTORY_LIMIT = 20
         private const val TITLE_LENGTH = 40
     }
