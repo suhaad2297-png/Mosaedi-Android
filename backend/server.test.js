@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, cleanHint, SYSTEM_PROMPT } = require('./server');
+const { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, SYSTEM_PROMPT, INTENT_PROMPT } = require('./server');
 
 const SECRET_KEY = 'sk-test-SECRET-KEY-123';
 
@@ -53,10 +53,13 @@ test('الدردشة تُرجع رد المزوّد وترسل المفتاح ل
   assert.equal(r.status, 200);
   assert.equal(JSON.parse(text).reply, 'أهلًا بك! أنا بخير.');
   assert.ok(!text.includes(SECRET_KEY), 'المفتاح يجب ألا يظهر في الرد');
-  assert.equal(s.seen.length, 1);
+  // استدعاءان للمزوّد: استخراج النية ثم الدردشة العادية، والمفتاح يذهب للمزوّد فقط في الاثنين
+  assert.equal(s.seen.length, 2);
+  assert.ok(s.seen[0].body.system.includes('محلّل نوايا'));
   assert.equal(s.seen[0].headers['x-api-key'], SECRET_KEY);
-  assert.equal(s.seen[0].body.messages[0].content, 'مرحبا');
-  assert.ok(s.seen[0].body.system.includes('مساعدي'));
+  assert.equal(s.seen[1].headers['x-api-key'], SECRET_KEY);
+  assert.equal(s.seen[1].body.messages[0].content, 'مرحبا');
+  assert.ok(s.seen[1].body.system.includes('مساعدي'));
   s.close();
 });
 
@@ -270,4 +273,68 @@ test('parseModelOutput: play_media مسموح', () => {
   const out = parseModelOutput('{"say":"سأشغل","action":{"type":"play_media","text":"أم كلثوم"}}');
   assert.equal(out.action.type, 'play_media');
   assert.equal(out.action.text, 'أم كلثوم');
+});
+
+test('parseIntent: يقبل intent ويعيد action، ويرفض none وغير المسموح', () => {
+  const ok = parseIntent('{"intent":"call","contact":" خالد ","text":"","app":"","say":"سأتصل بخالد"}');
+  assert.deepEqual(ok, { reply: 'سأتصل بخالد', action: { type: 'call', contact: 'خالد', text: '', app: '' } });
+  assert.equal(parseIntent('{"intent":"none","contact":"","text":"","app":"","say":""}'), null);
+  assert.equal(parseIntent('{"intent":"format_disk"}'), null);
+  assert.equal(parseIntent('ما عندي صلاحية'), null);
+});
+
+test('الدردشة: مرحلة النية تحول «شغل أغنية» إلى action حتى لو كانت الدردشة ترفض', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      seen.push(body.system.includes('محلّل نوايا') ? 'intent' : 'chat');
+      const text = body.system.includes('محلّل نوايا')
+        ? '{"intent":"play_media","contact":"","text":"فيروز","app":"","say":"سأشغل فيروز"}'
+        : 'ما عندي صلاحية';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text }] }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const app = createServer({ ...loadConfig({}), apiKey: 'k', appToken: '', upstream: `http://127.0.0.1:${upPort}` });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'شغل لي أغنية لفيروز' }] }),
+  });
+  const j = await r.json();
+  assert.equal(j.action.type, 'play_media');
+  assert.equal(j.action.text, 'فيروز');
+  assert.deepEqual(seen, ['intent']); // لم نصل لمرحلة الدردشة أصلًا
+  app.close(); upstream.close();
+});
+
+test('الدردشة: إن لم توجد نية تُكمل الدردشة العادية', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const isIntent = body.system.includes('محلّل نوايا');
+      seen.push(isIntent ? 'intent' : 'chat');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: isIntent ? '{"intent":"none"}' : 'عاصمة فرنسا باريس.' }] }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const app = createServer({ ...loadConfig({}), apiKey: 'k', appToken: '', upstream: `http://127.0.0.1:${upPort}` });
+  const port = await listen(app);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'ما عاصمة فرنسا' }] }),
+  });
+  const j = await r.json();
+  assert.equal(j.reply, 'عاصمة فرنسا باريس.');
+  assert.equal(j.action, undefined);
+  assert.deepEqual(seen, ['intent', 'chat']);
+  app.close(); upstream.close();
 });
