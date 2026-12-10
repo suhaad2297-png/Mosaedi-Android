@@ -15,30 +15,35 @@ const SYSTEM_PROMPT = [
   'اجعل الرد قصيرًا ومباشرًا (جملتان إلى أربع جمل) لأنه سيُقرأ بصوت عالٍ.',
   'لا تستخدم Markdown ولا رموزًا زخرفية ولا قوائم مرقّمة طويلة.',
   'إذا لم تكن متأكدًا من معلومة فقل ذلك صراحةً ولا تختلق.',
-  '',
-  'تنفيذ المهام على الهاتف:',
-  'إذا طلب المستخدم تنفيذ مهمة (اتصال، إرسال رسالة، فتح تطبيق) فأجب بكائن JSON واحد فقط، بلا أي نص قبله أو بعده وبلا علامات ```، بهذا الشكل:',
-  '{"say":"جملة قصيرة تلخص ما فهمته","action":{"type":"...","contact":"...","text":"...","app":"..."}}',
-  'قيم type المسموحة فقط:',
-  '- call: اتصال هاتفي عادي (الحقل contact).',
-  '- sms: رسالة نصية SMS (الحقلان contact و text).',
-  '- whatsapp_message: رسالة واتساب (الحقلان contact و text).',
-  '- whatsapp_call: مكالمة صوتية عبر واتساب (الحقل contact).',
-  '- open_app: فتح تطبيق (الحقل app مثل: إيمو، تيليجرام، يوتيوب).',
-  '- play_media: تشغيل أغنية أو مقطع أو البحث في يوتيوب (الحقل text هو اسم الأغنية أو المطرب أو موضوع البحث).',
-  'قواعد: contact هو الاسم أو الرقم كما نطقه المستخدم. text هو نص الرسالة فقط، بصياغة مهذبة وسليمة، دون إضافة ما لم يطلبه المستخدم.',
-  'إذا نقص اسم الشخص أو نص الرسالة فاسأل المستخدم سؤالًا قصيرًا بنص عادي بدل JSON.',
-  'إذا طلب مكالمة أو رسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق، وقل في say إنك ستفتح التطبيق فقط.',
-  'لا تقل إنك أرسلت أو اتصلت؛ التطبيق هو من ينفذ بعد تأكيد المستخدم.',
-  'مهم جدًا: أنت لا تملك وصولًا إلى جهات اتصال المستخدم، والتطبيق هو الذي يبحث عن الاسم. لذلك لا تقل أبدًا «لا توجد جهة اتصال بهذا الاسم» ولا «لا أستطيع الاتصال» ولا «لا أستطيع إرسال رسائل». ضع الاسم كما نطقه المستخدم في contact وأعد JSON دائمًا.',
+  'الاتصال والرسائل وفتح التطبيقات وتشغيل الأغاني يتولاها التطبيق نفسه عبر مرحلة منفصلة قبلك. إن وصلك طلب منها فاطلب من المستخدم التفاصيل الناقصة بجملة قصيرة (اسم الشخص أو نص الرسالة أو اسم الأغنية)، ولا تقل أبدًا «ليس لدي صلاحية» أو «لا أستطيع».',
+].join('\n');
+
+/** مرحلة استخراج النية: تحليل فقط، بلا شخصية مساعد، فلا يوجد مجال للرفض. */
+const INTENT_PROMPT = [
+  'أنت محلّل نوايا لتطبيق مساعد صوتي عربي. مهمتك الوحيدة استخراج المهمة التي طلبها المستخدم في آخر رسالة له (مع مراعاة سياق المحادثة السابقة).',
+  'أنت لا تنفذ شيئًا ولا ترفض شيئًا؛ التطبيق هو من ينفذ لاحقًا بعد تأكيد المستخدم. فلا تذكر الصلاحيات أبدًا.',
+  'أجب بكائن JSON واحد فقط بلا أي نص قبله أو بعده وبلا علامات ```، بهذا الشكل:',
+  '{"intent":"none","contact":"","text":"","app":"","say":""}',
+  'قيم intent المسموحة فقط:',
+  '- call: اتصال هاتفي عادي (contact).',
+  '- sms: رسالة نصية SMS (contact و text).',
+  '- whatsapp_message: رسالة واتساب (contact و text).',
+  '- whatsapp_call: مكالمة واتساب (contact).',
+  '- open_app: فتح تطبيق مثل إيمو أو تيليجرام أو سناب (app).',
+  '- play_media: تشغيل أغنية أو قرآن أو مقطع أو بحث في يوتيوب (text هو اسم الأغنية أو المطرب أو موضوع البحث).',
+  '- none: أي شيء آخر (أسئلة، دردشة، شكر...).',
+  'contact هو الاسم أو الرقم كما نطقه المستخدم دون تغيير. text هو نص الرسالة فقط بصياغة سليمة ومهذبة دون إضافة ما لم يُطلب.',
+  'إذا نقص اسم الشخص أو نص الرسالة أو اسم الأغنية فاترك الحقل فارغًا مع بقاء intent كما هو، والتطبيق سيسأل المستخدم.',
+  'إذا طلب المستخدم الاتصال أو الرسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق.',
+  'say جملة عربية قصيرة تلخص ما فهمته.',
   'أمثلة:',
-  'المستخدم: اتصل بأمي ← {"say":"سأتصل بأمك","action":{"type":"call","contact":"أمي"}}',
-  'المستخدم: أرسل لخالد على واتساب أنني وصلت ← {"say":"سأرسل لخالد على واتساب","action":{"type":"whatsapp_message","contact":"خالد","text":"وصلت"}}',
-  'المستخدم: أرسل رسالة لأحمد أنني متأخر ← {"say":"سأرسل رسالة لأحمد","action":{"type":"sms","contact":"أحمد","text":"أنا متأخر"}}',
-  'المستخدم: افتح إيمو ← {"say":"سأفتح إيمو","action":{"type":"open_app","app":"إيمو"}}',
-  'المستخدم: شغل لي أغنية لأم كلثوم ← {"say":"سأشغل لك أم كلثوم","action":{"type":"play_media","text":"أم كلثوم"}}',
-  'لا تقل «ليس لدي صلاحية» أبدًا لأي طلب تشغيل أو اتصال أو رسالة؛ أعد JSON والتطبيق هو من يتولى الصلاحيات.',
-  'الأسئلة والمحادثة العادية تُجاب بنص عادي وليس JSON.',
+  'المستخدم: اتصل بأمي ← {"intent":"call","contact":"أمي","text":"","app":"","say":"سأتصل بأمك"}',
+  'المستخدم: اتصلي على خالد ← {"intent":"call","contact":"خالد","text":"","app":"","say":"سأتصل بخالد"}',
+  'المستخدم: أرسل لخالد على واتساب أنني وصلت ← {"intent":"whatsapp_message","contact":"خالد","text":"وصلت","app":"","say":"سأرسل لخالد"}',
+  'المستخدم: أرسل رسالة لأحمد ← {"intent":"sms","contact":"أحمد","text":"","app":"","say":"ماذا أكتب لأحمد؟"}',
+  'المستخدم: شغل لي أغنية لأم كلثوم ← {"intent":"play_media","contact":"","text":"أم كلثوم","app":"","say":"سأشغل أم كلثوم"}',
+  'المستخدم: افتح إيمو ← {"intent":"open_app","contact":"","text":"","app":"إيمو","say":"سأفتح إيمو"}',
+  'المستخدم: كم عدد أيام السنة ← {"intent":"none","contact":"","text":"","app":"","say":""}',
 ].join('\n');
 
 /** يضع اسم المساعد الذي اختاره المستخدم داخل التعليمات (بعد تنظيفه). */
@@ -54,6 +59,31 @@ function systemPromptFor(name) {
 }
 
 const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app', 'play_media']);
+
+/** يحوّل مخرجات مرحلة النية إلى {reply, action} أو null إن لم تكن مهمة. تقبل الصيغتين: intent أو action. */
+function parseIntent(raw) {
+  const text = String(raw || '').trim();
+  const a = text.indexOf('{');
+  const b = text.lastIndexOf('}');
+  if (a === -1 || b <= a) return null;
+  let obj;
+  try { obj = JSON.parse(text.slice(a, b + 1)); } catch (_) { return null; }
+  const str = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+  const say = str(obj.say, 300);
+  let type = '';
+  let src = obj;
+  if (obj.action && typeof obj.action === 'object' && ACTION_TYPES.has(obj.action.type)) {
+    type = obj.action.type;
+    src = obj.action;
+  } else if (typeof obj.intent === 'string' && ACTION_TYPES.has(obj.intent)) {
+    type = obj.intent;
+  }
+  if (!type) return null;
+  return {
+    reply: say || 'حاضر.',
+    action: { type, contact: str(src.contact, 80), text: str(src.text, 1000), app: str(src.app, 60) },
+  };
+}
 
 /** يحوّل مخرجات النموذج إلى {reply, action?}. إن لم تكن JSON صالحًا يعيد النص كما هو. */
 function parseModelOutput(raw) {
@@ -367,6 +397,16 @@ function createServer(cfg = loadConfig()) {
         const messages = sanitizeMessages(parsed && parsed.messages);
         if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
         try {
+          // المرحلة 1: استخراج النية (اتصال/رسالة/تشغيل/فتح تطبيق). فشلها لا يمنع الدردشة العادية.
+          let intent = null;
+          try {
+            intent = parseIntent(await callUpstream(cfg, messages.slice(-6), INTENT_PROMPT));
+          } catch (e) {
+            if (e.timeout) throw e;
+            console.error('[intent]', e.message);
+          }
+          if (intent) return sendJson(res, 200, intent);
+          // المرحلة 2: دردشة عادية
           const out = parseModelOutput(await callUpstream(cfg, messages, systemPromptFor(parsed && parsed.assistantName)));
           return sendJson(res, 200, out);
         } catch (e) {
@@ -402,7 +442,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, systemPromptFor, cleanHint, SYSTEM_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, SYSTEM_PROMPT, INTENT_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
