@@ -36,8 +36,8 @@
     <string name="err_stt_unavailable">التعرف على الكلام عبر الخادم غير مفعّل، سأستخدم تعرف النظام.</string>
 
     <!-- خدمة الوصول -->
-    <string name="a11y_service_label">مساعدي: إرسال واتساب</string>
-    <string name="a11y_service_desc">تضغط زر الإرسال أو الاتصال في واتساب فقط، وبعد طلب صريح منك في مساعدي. لا تقرأ أي تطبيق آخر.</string>
+    <string name="a11y_service_label">مساعدي: التحكم بالجهاز</string>
+    <string name="a11y_service_desc">تمكّن مساعدي من التحكم بالجهاز لمستخدم كفيف بطلب صوتي صريح: الرجوع، فتح الإشعارات، قراءة ما على الشاشة، الضغط على الأزرار، الكتابة، وإرسال رسائل واتساب. لا ترسل محتوى الشاشة إلى أي جهة.</string>
     <string name="local_open_a11y">سأفتح إعدادات إمكانية الوصول. اختر مساعدي ثم فعّل الخدمة.</string>
 
     <!-- اسم المساعد -->
@@ -72,4 +72,24 @@
     <string name="status_none">لم يُلتقط بعد</string>
     <string name="status_seconds_ago">قبل %1$d ثانية</string>
     <string name="status_report">الفتح التلقائي مفعّل: %1$s\nالخدمة الخلفية تعمل: %2$s\nالظهور فوق التطبيقات: %3$s\nخدمة الوصول (لإرسال واتساب): %4$s\nآخر حدث لقفل الشاشة: %5$s</string>
+
+    <!-- التحكم بالجهاز -->
+    <string name="dev_need_service">للتحكم بالجهاز فعّل خدمة مساعدي من إعدادات إمكانية الوصول. سأفتحها لك الآن.</string>
+    <string name="dev_failed">تعذر تنفيذ الأمر.</string>
+    <string name="dev_back">تم الرجوع.</string>
+    <string name="dev_home">تم الانتقال إلى الشاشة الرئيسية.</string>
+    <string name="dev_recents">فتحت التطبيقات الأخيرة.</string>
+    <string name="dev_notifications">فتحت الإشعارات.</string>
+    <string name="dev_lock">تم قفل الشاشة.</string>
+    <string name="dev_lock_unsupported">قفل الشاشة بالصوت غير مدعوم في هذا الإصدار من أندرويد.</string>
+    <string name="dev_screen_prefix">على الشاشة:</string>
+    <string name="dev_screen_empty">لا أجد نصًا على الشاشة.</string>
+    <string name="dev_scrolled">تم التمرير.</string>
+    <string name="dev_cannot_scroll">لا يوجد ما يمكن تمريره.</string>
+    <string name="dev_not_found">لم أجد %1$s على الشاشة.</string>
+    <string name="dev_clicked">ضغطت على %1$s.</string>
+    <string name="dev_typed">تمت الكتابة.</string>
+    <string name="dev_no_field">لا أجد حقل كتابة على الشاشة. اضغط على الحقل أولًا.</string>
+    <string name="err_didnt_hear">لم أسمعك، تحدث من فضلك.</string>
+    <string name="err_didnt_understand">لم أفهم ما قلت، حاول مرة أخرى.</string>
 </resources>
