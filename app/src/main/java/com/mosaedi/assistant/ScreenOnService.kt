@@ -11,9 +11,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
+import android.view.View
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -105,8 +110,8 @@ class ScreenOnService : Service() {
         }
 
         /** يفتح المساعد ليرحّب ويستمع، بأكثر من طريقة، مع منع التكرار. */
-        fun trigger(context: Context) {
-            if (!Prefs(context).autoStart) return
+        fun trigger(context: Context, force: Boolean = false) {
+            if (!force && !Prefs(context).autoStart) return
             val now = System.currentTimeMillis()
             if (now - lastTriggerAt < 4_000) return
             lastTriggerAt = now
@@ -118,6 +123,9 @@ class ScreenOnService : Service() {
             // إشعار احتياطي دائمًا؛ يُلغى تلقائيًا إذا فتح التطبيق وحده
             postPrompt(context, intent)
 
+            // 0) أوثق طريقة: نافذة شفافة صغيرة (بإذن «العرض فوق التطبيقات») تجعل النظام يسمح بفتح الشاشة من الخلفية
+            if (launchWithOverlay(context, intent)) return
+
             // 1) عبر خدمة الوصول إن كانت متصلة
             val a11y = MosaediAccessibilityService.instance
             if (a11y != null) {
@@ -126,6 +134,27 @@ class ScreenOnService : Service() {
             // 2) مباشرة إن مُنح إذن «العرض فوق التطبيقات»
             if (Settings.canDrawOverlays(context)) {
                 try { context.startActivity(intent) } catch (e: Exception) { /* يبقى الإشعار */ }
+            }
+        }
+
+        private fun launchWithOverlay(context: Context, intent: Intent): Boolean {
+            if (!Settings.canDrawOverlays(context)) return false
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
+            return try {
+                val view = View(context)
+                val lp = WindowManager.LayoutParams(
+                    1, 1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT
+                )
+                wm.addView(view, lp)
+                val h = Handler(Looper.getMainLooper())
+                h.postDelayed({ try { context.startActivity(intent) } catch (e: Exception) { /* يبقى الإشعار */ } }, 150)
+                h.postDelayed({ try { wm.removeView(view) } catch (e: Exception) { /* تجاهل */ } }, 3_000)
+                true
+            } catch (e: Exception) {
+                false
             }
         }
 
