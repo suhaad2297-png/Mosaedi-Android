@@ -41,6 +41,31 @@ class CommandParserTest {
         assertNull(CommandParser.parsePlay("كم الساعة"))
     }
 
+    @Test fun deviceCommands() {
+        assertEquals(CommandParser.Device.BACK, CommandParser.parseDevice("ارجع")?.kind)
+        assertEquals(CommandParser.Device.READ, CommandParser.parseDevice("اقرأ الشاشة")?.kind)
+        assertEquals(CommandParser.Device.READ, CommandParser.parseDevice("وش على الشاشة")?.kind)
+        assertEquals(CommandParser.Device.NOTIFICATIONS, CommandParser.parseDevice("افتح الإشعارات")?.kind)
+        assertEquals(CommandParser.Device.HOME, CommandParser.parseDevice("الشاشة الرئيسية")?.kind)
+        assertEquals(CommandParser.Device.SCROLL_DOWN, CommandParser.parseDevice("مرر للأسفل")?.kind)
+        assertEquals(CommandParser.Device.SCROLL_UP, CommandParser.parseDevice("مرر للأعلى")?.kind)
+    }
+
+    @Test fun deviceClickAndType() {
+        val c = CommandParser.parseDevice("اضغط على موافق")
+        assertEquals(CommandParser.Device.CLICK, c?.kind)
+        assertEquals("موافق", c?.arg)
+        val t = CommandParser.parseDevice("اكتب هنا مرحبا بك")
+        assertEquals(CommandParser.Device.TYPE, t?.kind)
+        assertEquals("مرحبا بك", t?.arg)
+    }
+
+    @Test fun deviceDoesNotStealOtherCommands() {
+        assertNull(CommandParser.parseDevice("ما هي عاصمة فرنسا"))
+        assertNull(CommandParser.parseDevice("اتصل بأحمد"))
+        assertNull(CommandParser.parseDevice("اكتب لي رسالة لأحمد"))
+    }
+
     @Test fun rename() {
         assertEquals("سعد", CommandParser.parseRename("غيّر اسمك إلى سعد"))
         assertEquals("أبو ناصر", CommandParser.parseRename("سمّي نفسك أبو ناصر"))
