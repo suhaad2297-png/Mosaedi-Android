@@ -9,10 +9,13 @@ package com.mosaedi.assistant
  */
 object CommandParser {
 
-    private val callTriggers = setOf("اتصل", "كلم", "اتصلي")
-    private val whatsappWords = setOf("واتساب", "واتس", "الواتساب", "بالواتساب", "بالواتس", "الواتس", "whatsapp")
-    private val leadingPreps = setOf("ب", "على", "ع", "الى", "ل", "مع")
-    private val trailingPreps = setOf("عبر", "على", "في", "من", "ب", "ع")
+    private fun norm(vararg words: String): Set<String> = words.map { LocalCommands.normalize(it) }.toSet()
+
+    // كل القوائم تُطبَّع بنفس دالة تطبيع النص (مثلًا «على» تصير «علي» و«إلى» تصير «الي»)، وإلا لا تتطابق
+    private val callTriggers = norm("اتصل", "كلم", "اتصلي")
+    private val whatsappWords = norm("واتساب", "واتس", "الواتساب", "بالواتساب", "بالواتس", "الواتس", "whatsapp")
+    private val leadingPreps = norm("ب", "على", "ع", "الى", "ل", "مع")
+    private val trailingPreps = norm("عبر", "على", "في", "من", "ب", "ع")
 
     fun parseCall(input: String): ActionRequest? {
         val words = LocalCommands.normalize(input).split(" ").filter { it.isNotEmpty() }
@@ -34,8 +37,8 @@ object CommandParser {
         )
     }
 
-    private val playTriggers = setOf("شغل", "شغلي", "شغلني", "شغله", "شغلها", "ابحث", "دور")
-    private val playNoise = setOf(
+    private val playTriggers = norm("شغل", "شغلي", "شغلني", "شغله", "شغلها", "ابحث", "دور")
+    private val playNoise = norm(
         "لي", "لنا", "اغنيه", "الاغنيه", "اغنية", "فيديو", "مقطع", "اغاني", "اغنيتي", "موسيقى", "الموسيقى",
         "من", "في", "على", "عن", "ب", "يوتيوب", "اليوتيوب", "youtube", "قناه", "ال"
     )
