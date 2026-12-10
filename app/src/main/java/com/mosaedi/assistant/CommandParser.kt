@@ -81,4 +81,61 @@ object CommandParser {
         }
         return null
     }
+
+    // ───────────── التحكم بالجهاز ─────────────
+
+    enum class Device { BACK, HOME, RECENTS, NOTIFICATIONS, LOCK, READ, SCROLL_DOWN, SCROLL_UP, CLICK, TYPE }
+
+    data class DeviceCommand(val kind: Device, val arg: String = "")
+
+    private val devicePhrases: List<Pair<Device, Set<String>>> = listOf(
+        Device.BACK to norm("ارجع", "رجوع", "الرجوع", "للخلف", "ارجع للخلف", "ارجع خطوة", "ارجع للوراء", "خطوة للخلف", "ارجع الى الخلف"),
+        Device.HOME to norm("الشاشة الرئيسية", "الرئيسية", "اذهب للرئيسية", "روح للرئيسية", "ارجع للرئيسية", "افتح الرئيسية", "اذهب الى الشاشة الرئيسية"),
+        Device.RECENTS to norm("التطبيقات الاخيرة", "اخر التطبيقات", "التطبيقات المفتوحة", "افتح التطبيقات الاخيرة"),
+        Device.NOTIFICATIONS to norm("الاشعارات", "افتح الاشعارات", "اعرض الاشعارات", "اقرا الاشعارات", "وش الاشعارات", "ما هي الاشعارات"),
+        Device.LOCK to norm("اقفل الشاشة", "قفل الشاشة", "اطفئ الشاشة", "اقفل الجهاز"),
+        Device.READ to norm(
+            "اقرا الشاشة", "اقرا لي الشاشة", "ماذا على الشاشة", "وش على الشاشة", "ايش على الشاشة",
+            "ماذا في الشاشة", "اقرا ما على الشاشة", "اقرا لي ما على الشاشة", "ماذا يوجد على الشاشة", "اين انا"
+        ),
+        Device.SCROLL_DOWN to norm("مرر للاسفل", "مرر لاسفل", "انزل", "انزل للاسفل", "نزل", "مرر الى الاسفل", "مرر"),
+        Device.SCROLL_UP to norm("مرر للاعلى", "مرر لاعلى", "اطلع", "اصعد", "مرر الى الاعلى", "اطلع للاعلى")
+    )
+
+    private val clickTriggers = norm("اضغط", "انقر", "كبس", "اكبس")
+    private val clickNoise = norm("على", "زر", "الزر", "علي")
+    private val typePrefixes = listOf("اكتب هنا", "اكتب في الحقل", "اكتب النص", "ادخل النص", "املا الحقل", "اكتب بالحقل")
+        .map { LocalCommands.normalize(it) }.sortedByDescending { it.split(" ").size }
+
+    /** أوامر التحكم بالجهاز: «ارجع»، «اقرأ الشاشة»، «اضغط على موافق»، «اكتب هنا مرحبا»... */
+    fun parseDevice(input: String): DeviceCommand? {
+        val n = LocalCommands.normalize(input)
+        if (n.isEmpty()) return null
+        val words = n.split(" ").filter { it.isNotEmpty() }
+        if (words.size > 14) return null
+
+        // أوامر بنص بعدها: اكتب هنا ...
+        val originalWords = input.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (originalWords.size == words.size) {
+            for (prefix in typePrefixes) {
+                val pw = prefix.split(" ")
+                if (words.size > pw.size && words.take(pw.size) == pw) {
+                    val text = originalWords.drop(pw.size).joinToString(" ").trim()
+                    if (text.isNotEmpty()) return DeviceCommand(Device.TYPE, text)
+                }
+            }
+        }
+
+        // اضغط على X
+        if (words.size >= 2 && words.first() in clickTriggers) {
+            val label = words.drop(1).dropWhile { it in clickNoise }.joinToString(" ")
+            if (label.isNotEmpty()) return DeviceCommand(Device.CLICK, label)
+        }
+
+        // عبارات ثابتة
+        if (words.size <= 8) {
+            for ((kind, phrases) in devicePhrases) if (n in phrases) return DeviceCommand(kind)
+        }
+        return null
+    }
 }
