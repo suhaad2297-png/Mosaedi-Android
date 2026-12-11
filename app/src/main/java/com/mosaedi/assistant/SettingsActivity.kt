@@ -485,11 +485,11 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener {
         val token = prefs.appToken
         executor.execute {
             val message = try {
-                val health = AiClient.health(url, token)
-                if (!health.aiConfigured) {
+                val health = AiClient.health(url, token, prefs.deviceId)
+                if (health.aiConfigured == false) {
                     getString(R.string.test_ai_not_configured)
                 } else {
-                    val reply = AiClient.chat(url, token, listOf(ChatMessage.ROLE_USER to "أجب بكلمة واحدة فقط: جاهز"))
+                    val reply = AiClient.chat(url, token, listOf(ChatMessage.ROLE_USER to "أجب بكلمة واحدة فقط: جاهز"), prefs.deviceId)
                     getString(R.string.test_ai_ok, health.model ?: "-", reply)
                 }
             } catch (e: AiException) {
