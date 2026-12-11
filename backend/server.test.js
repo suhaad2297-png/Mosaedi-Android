@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, SYSTEM_PROMPT, INTENT_PROMPT } = require('./server');
+const { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, buildSttPrompt, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT } = require('./server');
 
 const SECRET_KEY = 'sk-test-SECRET-KEY-123';
 
@@ -26,20 +26,24 @@ async function setup(overrides = {}) {
   const cfg = { ...loadConfig({}), apiKey: SECRET_KEY, appToken: 'app-token', upstream: `http://127.0.0.1:${upPort}`, ...overrides.cfg };
   const app = createServer(cfg);
   const port = await listen(app);
-  const call = (path, { method = 'POST', body, token = 'app-token' } = {}) => fetch(`http://127.0.0.1:${port}${path}`, {
+  const call = (path, { method = 'POST', body, token = 'app-token', headers = {} } = {}) => fetch(`http://127.0.0.1:${port}${path}`, {
     method,
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
     body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
   });
   const close = () => { app.close(); upstream.close(); };
   return { call, seen, close };
 }
 
-test('health يعمل بدون توكن ويُظهر حالة الإعداد', async () => {
+test('health للعامة ok فقط والتفاصيل خلف التوكن', async () => {
   const s = await setup();
-  const r = await s.call('/health', { method: 'GET', token: null });
-  const j = await r.json();
-  assert.equal(r.status, 200);
+  const pub = await s.call('/health', { method: 'GET', token: null });
+  assert.equal(pub.status, 200);
+  assert.deepEqual(await pub.json(), { ok: true });
+  const wrong = await s.call('/health', { method: 'GET', token: 'wrong' });
+  assert.deepEqual(await wrong.json(), { ok: true });
+  const detailed = await s.call('/health', { method: 'GET' });
+  const j = await detailed.json();
   assert.equal(j.aiConfigured, true);
   assert.equal(j.tokenRequired, true);
   assert.ok(!JSON.stringify(j).includes(SECRET_KEY));
@@ -262,9 +266,14 @@ test('transcribe: يمرّر التلميح كـ prompt ويستخدم whisper-l
   const gPort = await listen(groq);
   const app = createServer({ ...loadConfig({}), appToken: '', groqKey: 'g', groqBase: `http://127.0.0.1:${gPort}` });
   const port = await listen(app);
-  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe?hint=${encodeURIComponent('خالد، أحمد')}`, { method: 'POST', body: Buffer.alloc(5000, 1) });
+  const hint = Buffer.from('خالد، أحمد', 'utf8').toString('base64');
+  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe?hint=${encodeURIComponent('اسم-في-الرابط')}`, {
+    method: 'POST', headers: { 'x-mosaedi-hint': hint }, body: Buffer.alloc(5000, 1),
+  });
   assert.equal(r.status, 200);
   assert.ok(body.includes('name="prompt"') && body.includes('خالد، أحمد'));
+  assert.ok(body.includes('دق لي') && body.includes('هسي') && body.includes('بوتيم') && body.includes('رسل'));
+  assert.ok(!body.includes('اسم-في-الرابط'), 'تلميح URL يجب تجاهله حتى لا تصل الأسماء للسجلات');
   assert.ok(body.includes('whisper-large-v3') && !body.includes('turbo'));
   app.close(); groq.close();
 });
@@ -337,4 +346,59 @@ test('الدردشة: إن لم توجد نية تُكمل الدردشة الع
   assert.equal(j.action, undefined);
   assert.deepEqual(seen, ['intent', 'chat']);
   app.close(); upstream.close();
+});
+
+
+test('loadConfig: يرفض قيم البيئة الفاسدة وNaN', () => {
+  assert.throws(() => loadConfig({ RATE_PER_MINUTE: 'abc' }), /invalid RATE_PER_MINUTE/);
+  assert.throws(() => loadConfig({ PORT: '99999' }), /invalid PORT/);
+  assert.throws(() => loadConfig({ MAX_AUDIO_BYTES: '-1' }), /invalid MAX_AUDIO_BYTES/);
+  assert.throws(() => loadConfig({ UPSTREAM_TIMEOUT_MS: '50000', REQUEST_TIMEOUT_MS: '10000' }), /REQUEST_TIMEOUT_MS/);
+  assert.throws(() => loadConfig({ GROQ_BASE_URL: 'http://example.com' }), /HTTPS is required/);
+});
+
+test('loadConfig: الإنتاج يرفض الإقلاع دون توكن', () => {
+  assert.throws(() => loadConfig({ NODE_ENV: 'production' }), /MOSAEDI_APP_TOKEN is required/);
+  assert.throws(() => loadConfig({ RENDER: 'true' }), /MOSAEDI_APP_TOKEN is required/);
+  assert.equal(loadConfig({ NODE_ENV: 'production', MOSAEDI_APP_TOKEN: 'tok' }).appToken, 'tok');
+});
+
+test('decodeHintHeader وbuildSttPrompt: ترويسة آمنة وكلمات لهجة', () => {
+  const encoded = Buffer.from('أحمد، خالد', 'utf8').toString('base64');
+  assert.equal(decodeHintHeader(encoded), 'أحمد، خالد');
+  assert.equal(decodeHintHeader('not base64!!'), '');
+  assert.equal(decodeHintHeader(''), '');
+  const prompt = buildSttPrompt('أحمد');
+  for (const word of ['دق', 'هسي', 'بوتيم', 'رسل', 'أحمد']) assert.ok(prompt.includes(word), word);
+});
+
+test('INTENT_PROMPT وparseIntent: سوداني وسعودي ومصري وimo وBOTIM صريحان', () => {
+  for (const phrase of ['دق لي على خالد واتس', 'دق لي على أمي بوتيم', 'رسل رسالة لفلان واتس', 'افتح لي البوتيم', 'كلّم محمد الحين', 'عايز أكلم سارة']) {
+    assert.ok(INTENT_PROMPT.includes(phrase), phrase);
+  }
+  assert.equal(parseIntent('{"intent":"botim_call","contact":"أمي","app":"بوتيم","say":"سأتصل"}').action.type, 'botim_call');
+  assert.equal(parseIntent('{"intent":"imo_message","contact":"خالد","text":"وصلت","app":"إيمو","say":"سأرسل"}').action.type, 'imo_message');
+});
+
+test('rateLimitKey: جهاز مختلف أو IP خلف وكيل موثوق يعطي مفتاحًا مختلفًا دون كشف التوكن', () => {
+  const cfg = { trustProxy: true };
+  const req = (headers) => ({ headers: { authorization: 'Bearer secret-token', ...headers }, socket: { remoteAddress: '10.0.0.1' } });
+  const a = rateLimitKey(cfg, req({ 'x-mosaedi-device': 'device-aaaa' }));
+  const b = rateLimitKey(cfg, req({ 'x-mosaedi-device': 'device-bbbb' }));
+  assert.notEqual(a, b);
+  assert.ok(!a.includes('secret-token'));
+  const ip1 = rateLimitKey(cfg, req({ 'x-forwarded-for': '203.0.113.1, 10.0.0.1' }));
+  const ip2 = rateLimitKey(cfg, req({ 'x-forwarded-for': '203.0.113.2, 10.0.0.1' }));
+  assert.notEqual(ip1, ip2);
+  const untrusted = rateLimitKey({ trustProxy: false }, req({ 'x-forwarded-for': '203.0.113.9' }));
+  assert.ok(untrusted.endsWith('ip:10.0.0.1'));
+});
+
+test('تحديد المعدل لكل جهاز لا لكل الخادم', async () => {
+  const s = await setup({ cfg: { ratePerMinute: 1 } });
+  const b = { messages: [{ role: 'user', content: 'x' }] };
+  assert.equal((await s.call('/v1/chat', { body: b, headers: { 'x-mosaedi-device': 'device-aaaa' } })).status, 200);
+  assert.equal((await s.call('/v1/chat', { body: b, headers: { 'x-mosaedi-device': 'device-bbbb' } })).status, 200);
+  assert.equal((await s.call('/v1/chat', { body: b, headers: { 'x-mosaedi-device': 'device-aaaa' } })).status, 429);
+  s.close();
 });
