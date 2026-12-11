@@ -209,15 +209,30 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val r = i.getStringExtra(MosaediAccessibilityService.EXTRA_RESULT) ?: return
         i.removeExtra(MosaediAccessibilityService.EXTRA_RESULT)
         if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(getString(R.string.act_wa_sent_confirmed))
-        if (r == MosaediAccessibilityService.RESULT_LISTEN && state == AssistantState.IDLE) requestListening()
+        if (r == MosaediAccessibilityService.RESULT_LISTEN) {
+            resetToIdle()
+            requestListening()
+        }
     }
 
     /** يُفتح التطبيق تلقائيًا عند فتح قفل الشاشة: رحّب ثم استمع. */
+    /** يعيد المساعد إلى حالة نظيفة مهما كانت حالته السابقة (خطأ، تفكير، نطق...) قبل بدء استماع جديد. */
+    private fun resetToIdle() {
+        recorder.cancel()
+        usingRecorder = false
+        voice.cancel()
+        tts.stop()
+        requestSeq++
+        listenAfterSpeak = false
+        setState(AssistantState.IDLE)
+    }
+
     private fun handleAutoListenIntent(i: Intent?) {
         if (i == null || !i.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) return
         i.removeExtra(EXTRA_AUTO_LISTEN)
         try { getSystemService(android.app.NotificationManager::class.java).cancel(ScreenOnService.ID_PROMPT) } catch (e: Exception) { /* تجاهل */ }
-        if (state != AssistantState.IDLE) return
+        resetToIdle()
+        DebugLog.add(this, "auto", "فتح تلقائي: ترحيب ثم استماع")
         if (prefs.speakReplies) {
             listenAfterSpeak = true
             setState(AssistantState.SPEAKING)
@@ -245,7 +260,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             setState(AssistantState.IDLE)
         }
         tts.stop()
-        if (state == AssistantState.SPEAKING) setState(AssistantState.IDLE)
+        if (state == AssistantState.SPEAKING || state == AssistantState.ERROR) setState(AssistantState.IDLE)
         super.onStop()
     }
 
