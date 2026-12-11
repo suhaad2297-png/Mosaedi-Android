@@ -29,12 +29,17 @@ const INTENT_PROMPT = [
   '- sms: رسالة نصية SMS (contact و text).',
   '- whatsapp_message: رسالة واتساب (contact و text).',
   '- whatsapp_call: مكالمة واتساب (contact).',
-  '- open_app: فتح تطبيق مثل إيمو أو تيليجرام أو سناب (app).',
+  '- imo_message: رسالة إيمو (contact و text).',
+  '- imo_call: مكالمة إيمو (contact).',
+  '- botim_message: رسالة بوتيم (contact و text).',
+  '- botim_call: مكالمة بوتيم (contact).',
+  '- open_app: فتح تطبيق مثل بوتيم أو إيمو أو تيليجرام أو سناب (app).',
   '- play_media: تشغيل أغنية أو قرآن أو مقطع أو بحث في يوتيوب (text هو اسم الأغنية أو المطرب أو موضوع البحث).',
   '- none: أي شيء آخر (أسئلة، دردشة، شكر...).',
   'contact هو الاسم أو الرقم كما نطقه المستخدم دون تغيير. text هو نص الرسالة فقط بصياغة سليمة ومهذبة دون إضافة ما لم يُطلب.',
   'إذا نقص اسم الشخص أو نص الرسالة أو اسم الأغنية فاترك الحقل فارغًا مع بقاء intent كما هو، والتطبيق سيسأل المستخدم.',
-  'إذا طلب المستخدم الاتصال أو الرسالة عبر تطبيق غير واتساب (مثل إيمو) فاستخدم open_app مع اسم التطبيق.',
+  'افهم اللهجات العربية العامية، خصوصًا السودانية والسعودية والمصرية. «دق لي على فلان» و«دق ليهو» و«كلّم فلان» تعني اتصالًا، و«رسل» و«ودّي» تعني إرسالًا، و«هسي» تعني الآن، و«شنو» تعني ماذا، و«منو» تعني من، و«داير/عايز» تعني أريد.',
+  'إذا ذُكر واتس/واتساب أو إيمو/ايمو أو بوتيم/البوتيم مع اتصال أو رسالة فاختر نوع الإجراء الخاص بذلك التطبيق نفسه، ولا تحوّله إلى مكالمة هاتفية أو واتساب. open_app للفتح فقط دون اتصال أو رسالة.',
   'say جملة عربية قصيرة تلخص ما فهمته.',
   'أمثلة:',
   'المستخدم: اتصل بأمي ← {"intent":"call","contact":"أمي","text":"","app":"","say":"سأتصل بأمك"}',
@@ -43,6 +48,14 @@ const INTENT_PROMPT = [
   'المستخدم: أرسل رسالة لأحمد ← {"intent":"sms","contact":"أحمد","text":"","app":"","say":"ماذا أكتب لأحمد؟"}',
   'المستخدم: شغل لي أغنية لأم كلثوم ← {"intent":"play_media","contact":"","text":"أم كلثوم","app":"","say":"سأشغل أم كلثوم"}',
   'المستخدم: افتح إيمو ← {"intent":"open_app","contact":"","text":"","app":"إيمو","say":"سأفتح إيمو"}',
+  'المستخدم: دق لي على خالد واتس ← {"intent":"whatsapp_call","contact":"خالد","text":"","app":"واتساب","say":"سأتصل بخالد واتساب"}',
+  'المستخدم: دق لي على أمي بوتيم ← {"intent":"botim_call","contact":"أمي","text":"","app":"بوتيم","say":"سأتصل بأمك بوتيم"}',
+  'المستخدم: رسل رسالة لفلان واتس أنا جاي هسي ← {"intent":"whatsapp_message","contact":"فلان","text":"أنا جاي هسي","app":"واتساب","say":"سأرسل لفلان واتساب"}',
+  'المستخدم: رسل لخالد ايمو وصلت ← {"intent":"imo_message","contact":"خالد","text":"وصلت","app":"إيمو","say":"سأرسل لخالد إيمو"}',
+  'المستخدم: افتح لي البوتيم ← {"intent":"open_app","contact":"","text":"","app":"بوتيم","say":"سأفتح بوتيم"}',
+  'المستخدم: كلّم محمد الحين ← {"intent":"call","contact":"محمد","text":"","app":"","say":"سأتصل بمحمد"}',
+  'المستخدم: عايز أكلم سارة على الواتس ← {"intent":"whatsapp_call","contact":"سارة","text":"","app":"واتساب","say":"سأتصل بسارة واتساب"}',
+  'المستخدم: هسي الساعة كم؟ ← {"intent":"none","contact":"","text":"","app":"","say":""}',
   'المستخدم: كم عدد أيام السنة ← {"intent":"none","contact":"","text":"","app":"","say":""}',
 ].join('\n');
 
@@ -58,7 +71,7 @@ function systemPromptFor(name) {
   return SYSTEM_PROMPT.replace('«مساعدي»', '«' + n + '»') + '\nالمستخدم اختار لك الاسم «' + n + '» فنادِ نفسك به إن سُئلت عن اسمك.';
 }
 
-const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'open_app', 'play_media']);
+const ACTION_TYPES = new Set(['call', 'sms', 'whatsapp_message', 'whatsapp_call', 'imo_message', 'imo_call', 'botim_message', 'botim_call', 'open_app', 'play_media']);
 
 /** يحوّل مخرجات مرحلة النية إلى {reply, action} أو null إن لم تكن مهمة. تقبل الصيغتين: intent أو action. */
 function parseIntent(raw) {
@@ -108,6 +121,27 @@ function parseModelOutput(raw) {
   return { reply: text };
 }
 
+function envNumber(env, name, fallback, min, max) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`invalid ${name}: expected a number between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function envUrl(env, name, fallback) {
+  const raw = String(env[name] || fallback).replace(/\/+$/, '');
+  let url;
+  try { url = new URL(raw); } catch (_) { throw new Error(`invalid ${name}: expected a valid URL`); }
+  const local = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+    throw new Error(`invalid ${name}: HTTPS is required except for localhost`);
+  }
+  return raw;
+}
+
 function loadConfig(env = process.env) {
   const groqKey = env.GROQ_API_KEY || '';
   const geminiKey = env.GEMINI_API_KEY || '';
@@ -116,32 +150,45 @@ function loadConfig(env = process.env) {
     groq: {
       apiKey: groqKey,
       model: env.GROQ_MODEL || 'openai/gpt-oss-120b',
-      upstream: (env.GROQ_BASE_URL || 'https://api.groq.com/openai').replace(/\/+$/, ''),
+      upstream: envUrl(env, 'GROQ_BASE_URL', 'https://api.groq.com/openai'),
     },
     gemini: {
       apiKey: geminiKey,
       model: env.GEMINI_MODEL || 'gemini-2.5-flash',
-      upstream: (env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
+      upstream: envUrl(env, 'GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com'),
     },
     anthropic: {
       apiKey: env.ANTHROPIC_API_KEY || '',
       model: env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
-      upstream: (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, ''),
+      upstream: envUrl(env, 'ANTHROPIC_BASE_URL', 'https://api.anthropic.com'),
     },
   };
+  const production = env.NODE_ENV === 'production' || env.RENDER === 'true';
+  const appToken = env.MOSAEDI_APP_TOKEN || '';
+  if (production && !appToken) {
+    throw new Error('MOSAEDI_APP_TOKEN is required in production');
+  }
+  const upstreamTimeoutMs = envNumber(env, 'UPSTREAM_TIMEOUT_MS', 25_000, 1_000, 60_000);
+  const requestTimeoutMs = envNumber(env, 'REQUEST_TIMEOUT_MS', 55_000, 5_000, 110_000);
+  if (requestTimeoutMs < upstreamTimeoutMs) {
+    throw new Error('invalid REQUEST_TIMEOUT_MS: must be at least UPSTREAM_TIMEOUT_MS');
+  }
   return {
-    port: Number(env.PORT || 8787),
+    port: Math.trunc(envNumber(env, 'PORT', 8787, 1, 65_535)),
     provider,
     ...byProvider[provider],
     groqKey: groqKey,
-    groqBase: (env.GROQ_BASE_URL || 'https://api.groq.com/openai').replace(/\/+$/, ''),
+    groqBase: envUrl(env, 'GROQ_BASE_URL', 'https://api.groq.com/openai'),
     sttModel: env.GROQ_STT_MODEL || 'whisper-large-v3',
-    maxAudioBytes: Number(env.MAX_AUDIO_BYTES || 4 * 1024 * 1024),
-    appToken: env.MOSAEDI_APP_TOKEN || '',
-    maxTokens: Number(env.MAX_TOKENS || 700),
-    ratePerMinute: Number(env.RATE_PER_MINUTE || 30),
-    upstreamTimeoutMs: Number(env.UPSTREAM_TIMEOUT_MS || 45000),
-    maxBodyBytes: 64 * 1024,
+    maxAudioBytes: Math.trunc(envNumber(env, 'MAX_AUDIO_BYTES', 4 * 1024 * 1024, 2_000, 20 * 1024 * 1024)),
+    appToken,
+    production,
+    trustProxy: env.TRUST_PROXY === 'true' || env.RENDER === 'true',
+    maxTokens: Math.trunc(envNumber(env, 'MAX_TOKENS', 700, 1, 4_000)),
+    ratePerMinute: Math.trunc(envNumber(env, 'RATE_PER_MINUTE', 30, 1, 10_000)),
+    upstreamTimeoutMs,
+    requestTimeoutMs,
+    maxBodyBytes: Math.trunc(envNumber(env, 'MAX_BODY_BYTES', 64 * 1024, 1_024, 1024 * 1024)),
   };
 }
 
@@ -221,13 +268,13 @@ function extractReply(cfg, data) {
   return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
 }
 
-function callUpstream(cfg, messages, system = SYSTEM_PROMPT) {
+function callUpstream(cfg, messages, system = SYSTEM_PROMPT, timeoutMs = cfg.upstreamTimeoutMs) {
   return new Promise((resolve, reject) => {
     const { url, payload, headers } = buildRequest(cfg, messages, system);
     const lib = url.protocol === 'https:' ? https : http;
     const req = lib.request(url, {
       method: 'POST',
-      timeout: cfg.upstreamTimeoutMs,
+      timeout: Math.max(1, Math.min(cfg.upstreamTimeoutMs, timeoutMs)),
       headers: Object.assign({
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(payload),
@@ -305,10 +352,9 @@ function buildMultipart(fields, file) {
 }
 
 /** تحويل الكلام إلى نص عبر Groq (Whisper). مستقل عن مزوّد الدردشة. */
-async function transcribe(cfg, audio, hint) {
+async function transcribe(cfg, audio, hint, timeoutMs = cfg.upstreamTimeoutMs) {
   const fields = { model: cfg.sttModel, language: 'ar', response_format: 'json', temperature: '0' };
-  // تلميح قصير (أسماء وكلمات أوامر) يحسّن دقة كتابة الأسماء العربية
-  if (hint) fields.prompt = hint;
+  fields.prompt = buildSttPrompt(hint);
   const mp = buildMultipart(
     fields,
     { name: 'audio.wav', type: 'audio/wav', data: audio }
@@ -317,7 +363,7 @@ async function transcribe(cfg, audio, hint) {
     cfg.groqBase + '/v1/audio/transcriptions',
     { authorization: 'Bearer ' + cfg.groqKey, 'content-type': mp.contentType },
     mp.body,
-    cfg.upstreamTimeoutMs
+    Math.max(1, Math.min(cfg.upstreamTimeoutMs, timeoutMs))
   );
   if (r.status < 200 || r.status >= 300) {
     const err = new Error('stt upstream status ' + r.status);
@@ -335,9 +381,32 @@ function cleanHint(h) {
   return h.replace(/[^\p{L}\p{N} ،,]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
+const STT_DIALECT_HINT = 'دق لي، دق ليهو، هسي، الساعة كم، بوتيم، البوتيم، رسل، رسل ليهو، واتس، واتساب، ايمو، إيمو، شنو، منو، داير، عايز، كلّم، افتح لي، شغّل لي';
+
+/** يبني تلميح STT من كلمات اللهجة وأسماء جهات الاتصال، دون تسجيل الأسماء في أي سجل. */
+function buildSttPrompt(hint) {
+  const names = cleanHint(hint);
+  return (names ? STT_DIALECT_HINT + '، ' + names : STT_DIALECT_HINT).slice(0, 450);
+}
+
+/**
+ * يقرأ تلميح الأسماء من ترويسة X-Mosaedi-Hint (Base64 لنص UTF-8) فقط.
+ * لا نقبل ?hint= حتى لا تصل الأسماء إلى سجلات الروابط والوسطاء.
+ */
+function decodeHintHeader(value) {
+  if (typeof value !== 'string' || !value || value.length > 1200) return '';
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(value)) return '';
+  try {
+    const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+    return cleanHint(Buffer.from(normalized, 'base64').toString('utf8'));
+  } catch (_) {
+    return '';
+  }
+}
+
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' });
   res.end(body);
 }
 
@@ -364,6 +433,26 @@ function readBody(req, limit) {
   });
 }
 
+function clientIp(cfg, req) {
+  if (cfg.trustProxy) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (/^[0-9a-fA-F:.]{3,45}$/.test(forwarded)) return forwarded;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+/**
+ * مفتاح تحديد المعدل: بصمة التوكن (لا التوكن نفسه) + معرّف جهاز اختياري من التطبيق
+ * أو عنوان العميل خلف وكيل Render. لا يُسجَّل المفتاح.
+ */
+function rateLimitKey(cfg, req) {
+  const auth = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  const tokenFingerprint = crypto.createHash('sha256').update(auth ? auth[1] : 'anonymous').digest('hex').slice(0, 16);
+  const device = String(req.headers['x-mosaedi-device'] || '').trim();
+  const devicePart = /^[A-Za-z0-9-]{8,64}$/.test(device) ? 'device:' + device : 'ip:' + clientIp(cfg, req);
+  return tokenFingerprint + ':' + devicePart;
+}
+
 function createServer(cfg = loadConfig()) {
   const hits = new Map();
   const sweep = setInterval(() => {
@@ -373,10 +462,10 @@ function createServer(cfg = loadConfig()) {
   sweep.unref();
 
   function limited(req) {
-    const ip = req.socket.remoteAddress || 'unknown';
+    const key = rateLimitKey(cfg, req);
     const now = Date.now();
-    let e = hits.get(ip);
-    if (!e || e.reset <= now) { e = { count: 0, reset: now + 60_000 }; hits.set(ip, e); }
+    let e = hits.get(key);
+    if (!e || e.reset <= now) { e = { count: 0, reset: now + 60_000 }; hits.set(key, e); }
     e.count += 1;
     return e.count > cfg.ratePerMinute;
   }
@@ -385,7 +474,9 @@ function createServer(cfg = loadConfig()) {
     try {
       const path = (req.url || '').split('?')[0];
       if (req.method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), sttConfigured: Boolean(cfg.groqKey), provider: cfg.provider, model: cfg.model, tokenRequired: Boolean(cfg.appToken) });
+        // العامة ترى ok فقط؛ التفاصيل لمن يملك توكن التطبيق الصحيح.
+        if (!cfg.appToken || !tokenOk(cfg, req)) return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, aiConfigured: Boolean(cfg.apiKey), sttConfigured: Boolean(cfg.groqKey), provider: cfg.provider, model: cfg.model, tokenRequired: true });
       }
       if (req.method === 'POST' && path === '/v1/chat') {
         if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
@@ -397,17 +488,20 @@ function createServer(cfg = loadConfig()) {
         const messages = sanitizeMessages(parsed && parsed.messages);
         if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
         try {
+          const deadline = Date.now() + cfg.requestTimeoutMs;
+          const remaining = () => deadline - Date.now();
           // المرحلة 1: استخراج النية (اتصال/رسالة/تشغيل/فتح تطبيق). فشلها لا يمنع الدردشة العادية.
           let intent = null;
           try {
-            intent = parseIntent(await callUpstream(cfg, messages.slice(-6), INTENT_PROMPT));
+            intent = parseIntent(await callUpstream(cfg, messages.slice(-6), INTENT_PROMPT, remaining()));
           } catch (e) {
-            if (e.timeout) throw e;
-            console.error('[intent]', e.message);
+            if (e.timeout && remaining() <= 0) throw e;
+            if (!e.timeout) console.error('[intent]', e.message);
           }
           if (intent) return sendJson(res, 200, intent);
-          // المرحلة 2: دردشة عادية
-          const out = parseModelOutput(await callUpstream(cfg, messages, systemPromptFor(parsed && parsed.assistantName)));
+          if (remaining() <= 0) throw Object.assign(new Error('request deadline exceeded'), { timeout: true });
+          // المرحلة 2: دردشة عادية ضمن المهلة الإجمالية نفسها
+          const out = parseModelOutput(await callUpstream(cfg, messages, systemPromptFor(parsed && parsed.assistantName), remaining()));
           return sendJson(res, 200, out);
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
@@ -424,8 +518,8 @@ function createServer(cfg = loadConfig()) {
         catch (e) { return sendJson(res, e.status === 413 ? 413 : 400, { error: e.status === 413 ? 'too_large' : 'invalid_audio' }); }
         if (audio.length < 2000) return sendJson(res, 400, { error: 'invalid_audio' });
         try {
-          const hint = cleanHint(new URL(req.url, 'http://x').searchParams.get('hint'));
-          return sendJson(res, 200, { text: await transcribe(cfg, audio, hint) });
+          const hint = decodeHintHeader(req.headers['x-mosaedi-hint']);
+          return sendJson(res, 200, { text: await transcribe(cfg, audio, hint, cfg.requestTimeoutMs) });
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[stt]', e.message);
@@ -442,11 +536,11 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, SYSTEM_PROMPT, INTENT_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, buildSttPrompt, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
   if (!cfg.apiKey) console.warn('تحذير: لا يوجد GROQ_API_KEY ولا GEMINI_API_KEY ولا ANTHROPIC_API_KEY — سيرد /v1/chat بالخطأ 503 حتى يُضبط أحدها.');
-  if (!cfg.appToken) console.warn('تحذير: MOSAEDI_APP_TOKEN غير مضبوط — أي شخص يعرف العنوان يستطيع استهلاك رصيدك.');
+  if (!cfg.appToken) console.warn('تحذير: MOSAEDI_APP_TOKEN غير مضبوط — وضع تطوير فقط؛ الإنتاج يرفض الإقلاع بدونه.');
   createServer(cfg).listen(cfg.port, () => console.log('Mosaedi backend (' + cfg.provider + ') listening on :' + cfg.port));
 }
