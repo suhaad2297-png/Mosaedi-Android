@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -95,6 +96,16 @@ class Prefs(context: Context) : ContactAliasStore {
         set(v) {
             val clean = v.trim()
             sp.edit().putString(K_TOKEN, if (clean.isEmpty()) "" else SecureStore.encrypt(clean)).apply()
+        }
+
+    /** معرّف تثبيت عشوائي لتحديد معدل الخادم لكل جهاز؛ لا يرتبط بهوية المستخدم ولا يُعرض. */
+    val deviceId: String
+        get() {
+            val stored = sp.getString(K_DEVICE_ID, null)
+            if (!stored.isNullOrBlank()) return stored
+            val created = UUID.randomUUID().toString()
+            sp.edit().putString(K_DEVICE_ID, created).apply()
+            return created
         }
 
     var speakReplies: Boolean
@@ -213,6 +224,7 @@ class Prefs(context: Context) : ContactAliasStore {
         private const val K_AUTOSTART = "auto_start"
         private const val K_URL = "backend_url"
         private const val K_TOKEN = "app_token"
+        private const val K_DEVICE_ID = "device_id"
         private const val K_SPEAK = "speak_replies"
         private const val K_AUTO = "auto_listen"
         private const val K_RATE = "speech_rate"
