@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,10 +29,12 @@ import java.util.Locale
  */
 class MosaediAccessibilityService : AccessibilityService() {
 
-    enum class Task { SEND, CALL }
+    enum class Task { SEND, CALL, PLAY }
 
     private val main = Handler(Looper.getMainLooper())
     private var lastAttempt = 0L
+    private var callStage = 0
+    private var callStageAt = 0L
     private var unlockReceiver: BroadcastReceiver? = null
 
     private var tts: TextToSpeech? = null
@@ -131,22 +134,104 @@ class MosaediAccessibilityService : AccessibilityService() {
     private fun attempt() {
         val t = task ?: return
         val now = SystemClock.elapsedRealtime()
-        if (now > deadline) { task = null; return }
+        if (now > deadline) {
+            // لم ننجح: سجّل ما على الشاشة لنعرف أسماء العناصر الحقيقية في هذا الجهاز
+            DebugLog.add(this, "a11y", "انتهت المهلة task=$t شاشة=[" + readScreen(25) + "]")
+            task = null
+            callStage = 0
+            return
+        }
         if (now - lastAttempt < 250) return
         lastAttempt = now
 
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString() ?: return
-        if (!pkg.startsWith("com.whatsapp")) return
+        val packageOk = if (t == Task.PLAY) pkg.contains("youtube") else pkg.startsWith("com.whatsapp")
+        if (!packageOk) return
 
-        val done = when (t) {
-            Task.SEND -> click(findById(root, "$pkg:id/send") ?: findByDescription(root, SEND_WORDS))
-            Task.CALL -> click(findByDescription(root, CALL_WORDS))
+        when (t) {
+            Task.SEND -> if (click(findById(root, "$pkg:id/send") ?: findByDescription(root, SEND_WORDS))) {
+                DebugLog.add(this, "a11y", "ضغطت إرسال")
+                task = null
+                main.postDelayed({ returnToApp(RESULT_SENT) }, 900)
+            }
+            Task.CALL -> attemptCall(root, now)
+            Task.PLAY -> if (clickFirstVideo(root)) {
+                DebugLog.add(this, "a11y", "ضغطت أول نتيجة في يوتيوب")
+                task = null
+            }
         }
-        if (done) {
-            task = null
-            if (t == Task.SEND) main.postDelayed({ returnToApp(RESULT_SENT) }, 900)
+    }
+
+    private fun attemptCall(root: AccessibilityNodeInfo, now: Long) {
+        if (callStage == 0) {
+            val btn = findLabelWithin(root, VOICE_CALL_HINTS, listOf("video", "فيديو"))
+                ?: findLabelWithin(root, listOf("call", "اتصال"), listOf("video", "فيديو"))
+            if (btn != null && click(btn)) {
+                callStage = 1
+                callStageAt = now
+                DebugLog.add(this, "a11y", "ضغطت زر الاتصال")
+            }
+        } else {
+            // نافذة التأكيد التي يعرضها واتساب أحيانًا
+            val confirm = findExactLabel(root, CONFIRM_CALL_WORDS)
+            if (confirm != null && click(confirm)) {
+                DebugLog.add(this, "a11y", "أكدت المكالمة")
+                task = null; callStage = 0
+            } else if (now - callStageAt > 5_000) {
+                task = null; callStage = 0
+            }
         }
+    }
+
+    private fun top(n: AccessibilityNodeInfo): Int {
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        return r.top
+    }
+
+    /** يضغط أول نتيجة فيديو في يوتيوب ليبدأ التشغيل. */
+    private fun clickFirstVideo(root: AccessibilityNodeInfo): Boolean {
+        val tagged = findLabelWithin(root, PLAY_HINTS, emptyList())
+        if (tagged != null && click(tagged)) return true
+        val cards = ArrayList<AccessibilityNodeInfo>()
+        collectClickable(root, cards, 0)
+        val best = cards
+            .filter { (it.contentDescription?.length ?: 0) >= 25 && top(it) > 250 }
+            .minByOrNull { top(it) }
+        return best != null && click(best)
+    }
+
+    private fun collectClickable(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
+        if (node == null || depth > 30) return
+        if (node.isClickable && node.isVisibleToUser) out.add(node)
+        for (i in 0 until node.childCount) collectClickable(node.getChild(i), out, depth + 1)
+    }
+
+    /** أول عنصر ظاهر يحوي أحد الكلمات ولا يحوي أيًّا من المستبعدة (مقارنة بعد التطبيع). */
+    private fun findLabelWithin(node: AccessibilityNodeInfo?, include: List<String>, exclude: List<String>, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 30) return null
+        if (node.isVisibleToUser) {
+            val inc = include.map { LocalCommands.normalize(it) }
+            val exc = exclude.map { LocalCommands.normalize(it) }
+            val hit = labelsOf(node).any { l -> inc.any { l.contains(it) } && exc.none { l.contains(it) } }
+            if (hit) return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findLabelWithin(node.getChild(i), include, exclude, depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findExactLabel(node: AccessibilityNodeInfo?, words: Set<String>, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 30) return null
+        if (node.isVisibleToUser && labelsOf(node).any { it in words }) return node
+        for (i in 0 until node.childCount) {
+            val found = findExactLabel(node.getChild(i), words, depth + 1)
+            if (found != null) return found
+        }
+        return null
     }
 
     // ───────────── التحكم بالجهاز ─────────────
@@ -374,7 +459,9 @@ class MosaediAccessibilityService : AccessibilityService() {
         @Volatile private var deadline = 0L
 
         private val SEND_WORDS = setOf("send", "إرسال", "ارسال")
-        private val CALL_WORDS = setOf("voice call", "audio call", "اتصال صوتي", "مكالمة صوتية", "اتصال")
+        private val VOICE_CALL_HINTS = listOf("voice call", "audio call", "اتصال صوتي", "مكالمة صوتية", "مكالمه صوتيه", "صوتي")
+        private val PLAY_HINTS = listOf("play video", "تشغيل الفيديو", "مشاهدة الفيديو")
+        private val CONFIRM_CALL_WORDS = setOf("call", "اتصال", "اتصل", "موافق", "ok").map { LocalCommands.normalize(it) }.toSet()
 
         /** يطلب من الخدمة تنفيذ خطوة واحدة في واتساب خلال مهلة قصيرة. */
         fun expect(t: Task, timeoutMs: Long = 20_000L) {
