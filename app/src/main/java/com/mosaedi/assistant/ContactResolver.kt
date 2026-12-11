@@ -12,6 +12,8 @@ object ContactResolver {
     sealed class Result {
         data class Found(val contact: Contact) : Result()
         data class Ambiguous(val names: List<String>) : Result()
+        /** تطابق ضعيف: نسأل المستخدم «هل تقصد …؟» بدل أن نرفض. */
+        data class Maybe(val contact: Contact) : Result()
         object NotFound : Result()
     }
 
@@ -63,7 +65,7 @@ object ContactResolver {
                 val number = c.getString(iNum).orEmpty()
                 if (name.isBlank() || number.isBlank()) continue
                 val sc = matchScore(name, spokenName)
-                if (sc < MIN_SCORE) continue
+                if (sc < WEAK_MIN_SCORE) continue
                 val isMobile = c.getInt(iType) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
                 val existing = candidates[id]
                 if (existing == null || (isMobile && !existing.isMobile)) {
@@ -76,6 +78,10 @@ object ContactResolver {
         val sorted = candidates.values.sortedByDescending { it.score }
         val top = sorted.first().score
         val best = sorted.filter { it.score == top }
+        if (top < MIN_SCORE) {
+            // لا تطابق قوي: اعرض أقرب اسم للتأكيد
+            return Result.Maybe(best.first().contact)
+        }
         return if (best.size == 1) Result.Found(best.first().contact)
         else Result.Ambiguous(best.take(3).map { it.contact.name })
     }
@@ -90,12 +96,12 @@ object ContactResolver {
     private fun stripAl(t: String): String = if (t.length > 3 && t.startsWith("ال")) t.substring(2) else t
 
     private val KINSHIP: List<Set<String>> = listOf(
-        setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "ماميتي"),
-        setOf("ابي", "ابوي", "بابا", "الوالد", "والدي", "ابويا", "بابي"),
-        setOf("اخوي", "اخي", "اخويا"),
-        setOf("اختي", "اختى"),
-        setOf("زوجتي", "حرمتي", "مرتي"),
-        setOf("زوجي", "رجلي")
+        setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "ماميتي", "mom", "mother", "mama", "mum", "mommy"),
+        setOf("ابي", "ابوي", "بابا", "الوالد", "والدي", "ابويا", "بابي", "dad", "father", "papa", "daddy"),
+        setOf("اخوي", "اخي", "اخويا", "brother", "bro"),
+        setOf("اختي", "اختى", "sister", "sis"),
+        setOf("زوجتي", "حرمتي", "مرتي", "wife"),
+        setOf("زوجي", "رجلي", "husband")
     )
 
     private fun queryVariants(spoken: String): List<String> {
@@ -138,7 +144,8 @@ object ContactResolver {
         val sim = maxOf(whole, tokenBest)
         if (sim >= 0.75) return 40 + (sim * 20).toInt()
         // عبر الأبجديات: «أحمد» ↔ «Ahmed» (كثيرون يحفظون الأسماء بالإنجليزية)
-        return skeletonScore(nT, qT)
+        val weakPlain = if (sim >= 0.6) 30 + ((sim - 0.6) * 50).toInt() else 0
+        return maxOf(weakPlain, skeletonScore(nT, qT))
     }
 
     private val AR_MAP = mapOf(
@@ -199,7 +206,11 @@ object ContactResolver {
             if (a.length < 2 || b.length < 2) continue
             best = maxOf(best, similarity(a, b))
         }
-        return if (best >= 0.8) 50 + ((best - 0.8) * 50).toInt() else 0
+        return when {
+            best >= 0.8 -> 50 + ((best - 0.8) * 50).toInt()
+            best >= 0.6 -> 30 + ((best - 0.6) * 50).toInt()
+            else -> 0
+        }
     }
 
     /** أسماء من جهات الاتصال تُرسل كتلميح للتعرف على الكلام فيكتب الأسماء بشكل أدق. */
@@ -260,4 +271,5 @@ object ContactResolver {
     }
 
     private const val MIN_SCORE = 50
+    private const val WEAK_MIN_SCORE = 30
 }
