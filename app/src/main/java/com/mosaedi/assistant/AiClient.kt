@@ -17,7 +17,11 @@ class AiException(val kind: Kind, message: String) : Exception(message) {
     }
 }
 
-data class HealthStatus(val aiConfigured: Boolean, val model: String?)
+/**
+ * حالة الصحة. الخادم يعيد للعامة {ok:true} فقط، والتفاصيل لمن يملك التوكن؛
+ * لذلك aiConfigured قد تكون null عند غياب التوكن أو خطئه، ولا تعني أن الذكاء غير مهيأ.
+ */
+data class HealthStatus(val ok: Boolean, val aiConfigured: Boolean?, val model: String?)
 
 /** إجراء طلبه الذكاء الاصطناعي (اتصال، رسالة، فتح تطبيق). لا يُنفَّذ قبل تأكيد المستخدم. */
 data class ActionRequest(val type: String, val contact: String, val text: String, val app: String)
@@ -33,14 +37,15 @@ data class ChatResult(val reply: String, val action: ActionRequest?)
  * مشفرًا Base64(UTF-8) مع جسم WAV الخام كما هو.
  * نقطة ربط للخادم: قراءة الترويسة X-Mosaedi-Hint وفك Base64 بدل ?hint=.
  *
- * مهلات: بدء Render البارد قد يتجاوز 50 ثانية؛ مهلة الصحة/القراءة أطول من ذلك
- * ومهلة قراءة المحادثة/التحويل تتسع للبدء البارد + مهلة المزوّد في الخادم (45ث).
+ * مهلات: بدء Render البارد قد يتجاوز 50 ثانية؛ مهلة الصحة 90ث، ومهلة قراءة
+ * المحادثة/التحويل 120ث تتسع للبدء البارد + مهلة الخادم الإجمالية (55ث افتراضيًا).
  */
 object AiClient {
     private const val CONNECT_TIMEOUT_MS = 20_000
     private const val CHAT_READ_TIMEOUT_MS = 120_000
     private const val HEALTH_READ_TIMEOUT_MS = 90_000
     const val HINT_HEADER = "X-Mosaedi-Hint"
+    const val DEVICE_HEADER = "X-Mosaedi-Device"
 
     private val localHosts = setOf("localhost", "127.0.0.1", "10.0.2.2", "[::1]", "::1")
 
@@ -105,18 +110,18 @@ object AiClient {
         return ChatResult(reply, action)
     }
 
-    fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>): String =
-        chatResult(baseUrl, token, history).reply
+    fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>, deviceId: String = ""): String =
+        chatResult(baseUrl, token, history, deviceId = deviceId).reply
 
-    fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>, assistantName: String = ""): ChatResult {
+    fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>, assistantName: String = "", deviceId: String = ""): ChatResult {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
-        val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history, assistantName), CHAT_READ_TIMEOUT_MS)
+        val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history, assistantName), CHAT_READ_TIMEOUT_MS, deviceId)
         if (code !in 200..299) throw statusError(code)
         return parseResult(text)
     }
 
     /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. التلميح في ترويسة، لا في الرابط. */
-    fun transcribe(baseUrl: String, token: String, wav: ByteArray, hint: String = ""): String {
+    fun transcribe(baseUrl: String, token: String, wav: ByteArray, hint: String = "", deviceId: String = ""): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         var conn: HttpURLConnection? = null
         try {
@@ -128,6 +133,7 @@ object AiClient {
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "audio/wav")
                 hintHeaderValue(hint)?.let { setRequestProperty(HINT_HEADER, it) }
+                if (deviceId.isNotBlank()) setRequestProperty(DEVICE_HEADER, deviceId.trim())
                 if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 setFixedLengthStreamingMode(wav.size)
                 outputStream.use { it.write(wav) }
@@ -152,16 +158,24 @@ object AiClient {
         }
     }
 
-    fun health(baseUrl: String, token: String): HealthStatus {
-        val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
-        val (code, text) = request("GET", "$base/health", token, null, HEALTH_READ_TIMEOUT_MS)
-        if (code !in 200..299) throw statusError(code)
+    fun parseHealth(body: String): HealthStatus {
         return try {
-            val o = JSONObject(text)
-            HealthStatus(o.optBoolean("aiConfigured", false), o.optString("model", "").ifBlank { null })
+            val o = JSONObject(body)
+            HealthStatus(
+                ok = o.optBoolean("ok", false),
+                aiConfigured = if (o.has("aiConfigured")) o.optBoolean("aiConfigured") else null,
+                model = o.optString("model", "").ifBlank { null }
+            )
         } catch (e: JSONException) {
             throw AiException(AiException.Kind.BAD_RESPONSE, "invalid health json")
         }
+    }
+
+    fun health(baseUrl: String, token: String, deviceId: String = ""): HealthStatus {
+        val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
+        val (code, text) = request("GET", "$base/health", token, null, HEALTH_READ_TIMEOUT_MS, deviceId)
+        if (code !in 200..299) throw statusError(code)
+        return parseHealth(text)
     }
 
     internal fun statusError(code: Int): AiException = when (code) {
@@ -172,7 +186,7 @@ object AiClient {
         else -> AiException(AiException.Kind.SERVER, "http $code")
     }
 
-    private fun request(method: String, url: String, token: String, body: String?, readTimeoutMs: Int): Pair<Int, String> {
+    private fun request(method: String, url: String, token: String, body: String?, readTimeoutMs: Int, deviceId: String = ""): Pair<Int, String> {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -180,6 +194,7 @@ object AiClient {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = readTimeoutMs
                 setRequestProperty("Accept", "application/json")
+                if (deviceId.isNotBlank()) setRequestProperty(DEVICE_HEADER, deviceId.trim())
                 if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 if (body != null) {
                     doOutput = true
