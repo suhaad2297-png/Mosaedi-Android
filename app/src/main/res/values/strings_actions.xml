@@ -92,4 +92,11 @@
     <string name="dev_no_field">لا أجد حقل كتابة على الشاشة. اضغط على الحقل أولًا.</string>
     <string name="err_didnt_hear">لم أسمعك، تحدث من فضلك.</string>
     <string name="err_didnt_understand">لم أفهم ما قلت، حاول مرة أخرى.</string>
+
+    <string name="confirm_maybe">لم أجد %1$s بالضبط. هل تقصد %2$s؟ قل نعم أو لا.</string>
+    <string name="settings_debug_title">سجل التشخيص</string>
+    <string name="settings_debug_copy">نسخ السجل</string>
+    <string name="settings_debug_clear">مسح السجل</string>
+    <string name="debug_copied">تم نسخ السجل</string>
+    <string name="debug_empty">لا توجد أحداث بعد.</string>
 </resources>
