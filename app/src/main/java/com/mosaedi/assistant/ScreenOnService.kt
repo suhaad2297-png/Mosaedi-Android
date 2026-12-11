@@ -99,6 +99,7 @@ class ScreenOnService : Service() {
         fun handleScreenEvent(context: Context, action: String?) {
             lastEventAt = System.currentTimeMillis()
             lastEventName = action ?: ""
+            DebugLog.add(context, "screen", action ?: "?")
             when (action) {
                 Intent.ACTION_USER_PRESENT -> trigger(context)
                 // أجهزة بلا قفل أو بقفل «تمرير» قد لا ترسل USER_PRESENT: نتصرف عند إضاءة الشاشة إن لم تكن مقفلة
@@ -115,6 +116,7 @@ class ScreenOnService : Service() {
             val now = System.currentTimeMillis()
             if (now - lastTriggerAt < 4_000) return
             lastTriggerAt = now
+            DebugLog.add(context, "trigger", "فتح المساعد force=$force overlay=${Settings.canDrawOverlays(context)} a11y=${MosaediAccessibilityService.instance != null}")
 
             val intent = Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
