@@ -3,12 +3,21 @@ package com.mosaedi.assistant
 import android.content.Context
 import android.net.Uri
 import android.provider.ContactsContract
+import java.util.Locale
 
-/** يبحث في جهات الاتصال عن الاسم الذي نطقه المستخدم (يتطلب إذن READ_CONTACTS). */
+/**
+ * حلّ أسماء جهات الاتصال كما ينطقها المستخدم (عربي/إنجليزي/تهجئة حرفًا حرفًا)،
+ * وتصنيف أرقام الهاتف دون افتراض دولة.
+ *
+ * الدوال النقية ([matchScore]، [rankContacts]، [parseSpelledName]،
+ * [classifyNumber]…) قابلة للاختبار دون Android؛ [find]/[findDetailed]
+ * تقرآن جهات الاتصال من الجهاز (يتطلبان إذن READ_CONTACTS).
+ */
 object ContactResolver {
 
     data class Contact(val id: Long, val name: String, val number: String)
 
+    /** النتيجة القديمة (توافق مع ActionExecutor الحالي). */
     sealed class Result {
         data class Found(val contact: Contact) : Result()
         data class Ambiguous(val names: List<String>) : Result()
@@ -17,7 +26,22 @@ object ContactResolver {
         object NotFound : Result()
     }
 
+    /** النتيجة المفصّلة الجديدة: مرشحون وأرقام متعددة تُعاد للسؤال، لا اختيار صامت. */
+    sealed class Resolution {
+        data class Unique(val contact: ContactChoice, val score: Int, val matchedVia: String) : Resolution()
+        /** اسم واحد بأكثر من رقم مختلف: يجب أن يسأل الحوار أيّ رقم. */
+        data class MultipleNumbers(val contact: ContactChoice, val score: Int, val matchedVia: String) : Resolution()
+        /** أسماء متشابهة/متقاربة الدرجة: يجب أن يسأل الحوار أيّ شخص. */
+        data class Ambiguous(val candidates: List<ScoredContact>) : Resolution()
+        data class Maybe(val candidate: ScoredContact) : Resolution()
+        object NotFound : Resolution()
+    }
+
+    data class ScoredContact(val contact: ContactChoice, val score: Int, val matchedVia: String)
+
     const val WHATSAPP_CALL_MIME = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+
+    // ───────────────────────── أرقام الهاتف ─────────────────────────
 
     /** يحوّل الأرقام العربية-الهندية إلى لاتينية ويحذف المسافات والرموز. يعيد null إن لم يكن رقمًا. */
     fun spokenNumber(input: String): String? {
@@ -36,76 +60,469 @@ object ContactResolver {
         return if (digits >= 5) sb.toString() else null
     }
 
-    fun find(context: Context, spokenName: String): Result {
-        if (key(spokenName).isEmpty()) return Result.NotFound
+    private val digitWords = mapOf(
+        "صفر" to '0', "زيرو" to '0', "zero" to '0',
+        "واحد" to '1', "واحده" to '1', "one" to '1',
+        "اتنين" to '2', "اثنين" to '2', "اثنان" to '2', "تنين" to '2', "two" to '2',
+        "تلاته" to '3', "ثلاثه" to '3', "تلات" to '3', "three" to '3',
+        "اربعه" to '4', "اربع" to '4', "four" to '4',
+        "خمسه" to '5', "خمس" to '5', "five" to '5',
+        "سته" to '6', "ست" to '6', "six" to '6',
+        "سبعه" to '7', "سبع" to '7', "seven" to '7',
+        "تمانيه" to '8', "ثمانيه" to '8', "تمان" to '8', "eight" to '8',
+        "تسعه" to '9', "تسع" to '9', "nine" to '9'
+    ).mapKeys { LocalCommands.normalize(it.key) }
 
-        // لكل جهة اتصال: أفضل رقم (نفضّل الجوال) مع درجة تطابق الاسم
-        class Candidate(val contact: Contact, val score: Int, val isMobile: Boolean)
-        val candidates = LinkedHashMap<Long, Candidate>()
+    /** «صفر تسعة واحد اتنين…» أو «+249…» منطوقة كلماتٍ/أرقامًا → سلسلة أرقام، وإلا null. */
+    fun parseSpokenPhoneNumber(input: String): String? {
+        spokenNumber(input)?.let { return it }
+        val words = LocalCommands.normalize(input).split(" ").filter { it.isNotEmpty() }
+        if (words.size < 5) return null
+        val sb = StringBuilder()
+        for (w in words) {
+            when {
+                w == "زائد" || w == "plus" -> if (sb.isEmpty()) sb.append('+') else return null
+                digitWords.containsKey(w) -> sb.append(digitWords[w])
+                w.all { it.isDigit() } -> sb.append(w)
+                else -> return null
+            }
+        }
+        return if (sb.count { it.isDigit() } >= 5) sb.toString() else null
+    }
+
+    /** تصنيف رقم: دولي جاهز، أو يحتاج دولة/رقمًا كاملًا (لا نفترض السعودية ولا غيرها). */
+    sealed class PhoneClassification {
+        /** رقم بصيغة E.164 مثل ‎+2499xxxxxxxx‎. */
+        data class E164(val number: String, val countryIso: String?) : PhoneClassification()
+        /** رقم محلي غامض: اسأل عن الدولة أو الرقم الكامل بمفتاح الدولة. */
+        data class NeedsCountry(val rawDigits: String, val hintIso: String?) : PhoneClassification()
+        data class Invalid(val raw: String) : PhoneClassification()
+    }
+
+    /** مفاتيح دول مدعومة صراحةً (السودان أولًا). المفتاح ISO، القيمة مفتاح الاتصال. */
+    val COUNTRY_CALLING_CODES: Map<String, String> = linkedMapOf(
+        "SD" to "249", "SA" to "966", "EG" to "20", "AE" to "971", "QA" to "974",
+        "KW" to "965", "OM" to "968", "BH" to "973", "JO" to "962", "LB" to "961",
+        "SY" to "963", "IQ" to "964", "YE" to "967", "LY" to "218", "TN" to "216",
+        "DZ" to "213", "MA" to "212", "PS" to "970", "GB" to "44", "US" to "1"
+    )
+
+    private val countryNames: Map<String, String> = listOf(
+        "السودان" to "SD", "سودان" to "SD", "sudan" to "SD",
+        "السعودية" to "SA", "سعودية" to "SA", "المملكة" to "SA", "saudi" to "SA",
+        "مصر" to "EG", "egypt" to "EG",
+        "الامارات" to "AE", "الإمارات" to "AE", "uae" to "AE",
+        "قطر" to "QA", "qatar" to "QA", "الكويت" to "KW", "kuwait" to "KW",
+        "عمان" to "OM", "oman" to "OM", "البحرين" to "BH", "bahrain" to "BH",
+        "الاردن" to "JO", "الأردن" to "JO", "jordan" to "JO",
+        "لبنان" to "LB", "سوريا" to "SY", "العراق" to "IQ", "اليمن" to "YE",
+        "ليبيا" to "LY", "تونس" to "TN", "الجزائر" to "DZ", "المغرب" to "MA",
+        "فلسطين" to "PS", "بريطانيا" to "GB", "امريكا" to "US", "أمريكا" to "US"
+    ).associate { LocalCommands.normalize(it.first) to it.second }
+
+    /** جواب سؤال الدولة («السودان» / «+249» / «249») → ISO، وإلا null. */
+    fun parseCountryAnswer(input: String): String? {
+        val n = LocalCommands.normalize(input).trim()
+        countryNames[n]?.let { return it }
+        for ((name, iso) in countryNames) if (n.split(" ").contains(name)) return iso
+        val digits = n.filter { it.isDigit() }
+        if (digits.isNotEmpty() && n.all { it.isDigit() || it == '+' || it == ' ' }) {
+            return COUNTRY_CALLING_CODES.entries.firstOrNull { it.value == digits }?.key
+        }
+        return null
+    }
+
+    fun countrySpokenAr(iso: String): String = when (iso.uppercase(Locale.ROOT)) {
+        "SD" -> "السودان"; "SA" -> "السعودية"; "EG" -> "مصر"; "AE" -> "الإمارات"
+        "QA" -> "قطر"; "KW" -> "الكويت"; "OM" -> "عُمان"; "BH" -> "البحرين"
+        "JO" -> "الأردن"; "LB" -> "لبنان"; "SY" -> "سوريا"; "IQ" -> "العراق"
+        "YE" -> "اليمن"; "LY" -> "ليبيا"; "TN" -> "تونس"; "DZ" -> "الجزائر"
+        "MA" -> "المغرب"; "PS" -> "فلسطين"; "GB" -> "بريطانيا"; "US" -> "أمريكا"
+        else -> iso
+    }
+
+    /**
+     * يصنّف رقمًا منطوقًا/محفوظًا. الرقم الدولي (+ أو 00) جاهز؛ الرقم المحلي
+     * الذي يبدأ بصفر أو بلا مفتاح دولة يُعاد [PhoneClassification.NeedsCountry]
+     * حتى لو بدا سودانيًا (09…) أو سعوديًا (05…) — نسأل ولا نفترض.
+     * [knownCountryIso] تُمرَّر فقط إن أكّدها المستخدم/الإعداد صراحةً.
+     */
+    fun classifyNumber(raw: String, knownCountryIso: String? = null): PhoneClassification {
+        val parsed = parseSpokenPhoneNumber(raw) ?: spokenNumber(raw)
+            ?: return PhoneClassification.Invalid(raw)
+        val digits = parsed.filter { it.isDigit() }
+        if (parsed.startsWith("+")) {
+            if (digits.length !in 8..15) return PhoneClassification.Invalid(raw)
+            val iso = COUNTRY_CALLING_CODES.entries
+                .sortedByDescending { it.value.length }
+                .firstOrNull { digits.startsWith(it.value) }?.key
+            return PhoneClassification.E164("+$digits", iso)
+        }
+        if (digits.startsWith("00") && digits.length >= 10) {
+            val intl = digits.drop(2)
+            val iso = COUNTRY_CALLING_CODES.entries
+                .sortedByDescending { it.value.length }
+                .firstOrNull { intl.startsWith(it.value) }?.key
+            return PhoneClassification.E164("+$intl", iso)
+        }
+        if (knownCountryIso != null) {
+            applyCountry(digits, knownCountryIso)?.let { return it }
+        }
+        // تلميح فقط للسؤال («رقم سوداني؟») لا قرار: 09 سوداني/مصري… و05 سعودي/غيره
+        val hint = when {
+            digits.length == 10 && (digits.startsWith("09") || digits.startsWith("01")) -> "SD"
+            digits.length == 10 && digits.startsWith("05") -> "SA"
+            digits.length == 11 && digits.startsWith("01") -> "EG"
+            else -> null
+        }
+        return PhoneClassification.NeedsCountry(digits, hint)
+    }
+
+    /** يركّب رقمًا محليًا مع دولة أكّدها المستخدم: يحذف صفر البداية ويضيف المفتاح. */
+    fun applyCountry(rawDigits: String, countryIso: String): PhoneClassification.E164? {
+        val code = COUNTRY_CALLING_CODES[countryIso.uppercase(Locale.ROOT)] ?: return null
+        var d = rawDigits.filter { it.isDigit() }
+        if (d.startsWith(code) && d.length > code.length + 6) return PhoneClassification.E164("+$d", countryIso.uppercase(Locale.ROOT))
+        if (d.startsWith("0")) d = d.drop(1)
+        if (d.length !in 7..12) return null
+        return PhoneClassification.E164("+$code$d", countryIso.uppercase(Locale.ROOT))
+    }
+
+    // ───────────────────────── البحث في الجهاز ─────────────────────────
+
+    fun find(context: Context, spokenName: String): Result =
+        when (val r = findDetailed(context, spokenName, null)) {
+            is Resolution.Unique -> {
+                val num = r.contact.numbers.firstOrNull()
+                if (num == null) Result.NotFound
+                else Result.Found(Contact(r.contact.id, r.contact.displayName, num.number))
+            }
+            // أرقام متعددة: لا اختيار صامت؛ نعيدها غموضًا حتى يربط المنسق الحوار
+            is Resolution.MultipleNumbers -> Result.Ambiguous(
+                r.contact.numbers.map { "${r.contact.displayName} – آخره ${it.lastDigits}" }
+            )
+            is Resolution.Ambiguous -> Result.Ambiguous(r.candidates.map { it.contact.displayName })
+            is Resolution.Maybe -> {
+                val num = r.candidate.contact.numbers.firstOrNull()
+                if (num == null) Result.NotFound
+                else Result.Maybe(Contact(r.candidate.contact.id, r.candidate.contact.displayName, num.number))
+            }
+            Resolution.NotFound -> Result.NotFound
+        }
+
+    fun findDetailed(context: Context, spokenName: String, aliasStore: ContactAliasStore?): Resolution {
+        val contacts = readAllContacts(context) ?: return Resolution.NotFound
+        val aliases = aliasStore?.allAliases().orEmpty()
+        val withAliases = contacts.map { c ->
+            if (aliases[c.id].isNullOrEmpty()) c else c.copy(aliases = (c.aliases + aliases[c.id].orEmpty()).distinct())
+        }
+        return rankContacts(withAliases, spokenName)
+    }
+
+    /** كل جهات الاتصال بأرقامها (للحوار/المنسق). null عند غياب الإذن. */
+    fun readAllContacts(context: Context): List<ContactChoice>? {
         val cols = arrayOf(
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
-            ContactsContract.CommonDataKinds.Phone.TYPE
+            ContactsContract.CommonDataKinds.Phone.TYPE,
+            ContactsContract.CommonDataKinds.Phone.LABEL
         )
         val cursor = try {
             context.contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, cols, null, null, null)
         } catch (e: SecurityException) {
             null
-        } ?: return Result.NotFound
-
+        } ?: return null
+        val byId = LinkedHashMap<Long, ContactChoice>()
         cursor.use { c ->
             val iId = c.getColumnIndexOrThrow(cols[0])
             val iName = c.getColumnIndexOrThrow(cols[1])
             val iNum = c.getColumnIndexOrThrow(cols[2])
             val iType = c.getColumnIndexOrThrow(cols[3])
+            val iLabel = c.getColumnIndex(cols[4])
             while (c.moveToNext()) {
                 val id = c.getLong(iId)
-                val name = c.getString(iName).orEmpty()
-                val number = c.getString(iNum).orEmpty()
+                val name = c.getString(iName).orEmpty().trim()
+                val number = c.getString(iNum).orEmpty().trim()
                 if (name.isBlank() || number.isBlank()) continue
-                val sc = matchScore(name, spokenName)
-                if (sc < WEAK_MIN_SCORE) continue
-                val isMobile = c.getInt(iType) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
-                val existing = candidates[id]
-                if (existing == null || (isMobile && !existing.isMobile)) {
-                    candidates[id] = Candidate(Contact(id, name, number), sc, isMobile)
+                val type = c.getInt(iType)
+                val label = when (type) {
+                    ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE -> "جوال"
+                    ContactsContract.CommonDataKinds.Phone.TYPE_HOME -> "بيت"
+                    ContactsContract.CommonDataKinds.Phone.TYPE_WORK -> "عمل"
+                    else -> if (iLabel >= 0) c.getString(iLabel).orEmpty() else ""
+                }
+                val option = PhoneOption(number, label, type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
+                val existing = byId[id]
+                byId[id] = if (existing == null) {
+                    ContactChoice(id, name, listOf(option))
+                } else {
+                    // إزالة تكرار الرقم نفسه بصيغ مختلفة (+249… مقابل 09…) قدر الإمكان
+                    val dup = existing.numbers.any { sameNumber(it.number, number) }
+                    if (dup) existing else existing.copy(numbers = existing.numbers + option)
                 }
             }
         }
-        if (candidates.isEmpty()) return Result.NotFound
-
-        val sorted = candidates.values.sortedByDescending { it.score }
-        val top = sorted.first().score
-        val best = sorted.filter { it.score == top }
-        if (top < MIN_SCORE) {
-            // لا تطابق قوي: اعرض أقرب اسم للتأكيد
-            return Result.Maybe(best.first().contact)
-        }
-        return if (best.size == 1) Result.Found(best.first().contact)
-        else Result.Ambiguous(best.take(3).map { it.contact.name })
+        return byId.values.toList()
     }
 
-    // ───────────── المطابقة (دوال نقية قابلة للاختبار) ─────────────
+    internal fun sameNumber(a: String, b: String): Boolean {
+        val da = a.filter { it.isDigit() }
+        val db = b.filter { it.isDigit() }
+        if (da == db) return true
+        val ta = da.trimStart('0')
+        val tb = db.trimStart('0')
+        return ta.length >= 9 && tb.length >= 9 && (ta.endsWith(tb.takeLast(9)) && tb.endsWith(ta.takeLast(9)))
+    }
 
-    /** يبقي الحروف والأرقام والمسافات فقط (يزيل الرموز والإيموجي) بعد التطبيع العربي. */
+    /**
+     * ترتيب نقي للمرشحين. تشابه متقارب (فرق ≤10 وكلاهما قوي) = غموض يُسأل عنه،
+     * واسم واحد بأرقام مختلفة = [Resolution.MultipleNumbers] يُسأل عنه.
+     */
+    fun rankContacts(contacts: List<ContactChoice>, spoken: String): Resolution {
+        val spelled = parseSpelledName(spoken)
+        val query = spelled ?: spoken
+        val scored = contacts.mapNotNull { c ->
+            var best = matchScore(c.displayName, query)
+            var via = c.displayName
+            for (alias in c.aliases) {
+                val s = matchScore(alias, query)
+                if (s > best) { best = s; via = alias }
+            }
+            if (best < WEAK_MIN_SCORE) null else ScoredContact(c, best, via)
+        }.sortedWith(compareByDescending<ScoredContact> { it.score }.thenBy { it.contact.displayName })
+        if (scored.isEmpty()) return Resolution.NotFound
+        val top = scored.first()
+        if (top.score < MIN_SCORE) return Resolution.Maybe(top)
+        val close = scored.filter { it.score >= MIN_SCORE && top.score - it.score <= AMBIGUITY_MARGIN }
+        if (close.size > 1) return Resolution.Ambiguous(close.take(4))
+        val distinctNumbers = top.contact.numbers.distinctBy { it.number.filter { ch -> ch.isDigit() } }
+        return if (distinctNumbers.size > 1) {
+            Resolution.MultipleNumbers(top.contact.copy(numbers = distinctNumbers), top.score, top.matchedVia)
+        } else {
+            Resolution.Unique(top.contact, top.score, top.matchedVia)
+        }
+    }
+
+    // ───────────────────────── التهجئة حرفًا حرفًا ─────────────────────────
+
+    private val arabicLetterNames = mapOf(
+        "الف" to 'ا', "باء" to 'ب', "با" to 'ب', "تاء" to 'ت', "تا" to 'ت',
+        "ثاء" to 'ث', "ثا" to 'ث', "جيم" to 'ج', "حاء" to 'ح', "حا" to 'ح',
+        "خاء" to 'خ', "خا" to 'خ', "دال" to 'د', "ذال" to 'ذ', "راء" to 'ر', "را" to 'ر',
+        "زاي" to 'ز', "زين" to 'ز', "سين" to 'س', "شين" to 'ش', "صاد" to 'ص',
+        "ضاد" to 'ض', "طاء" to 'ط', "طا" to 'ط', "ظاء" to 'ظ', "ظا" to 'ظ',
+        "عين" to 'ع', "غين" to 'غ', "فاء" to 'ف', "فا" to 'ف', "قاف" to 'ق',
+        "كاف" to 'ك', "لام" to 'ل', "ميم" to 'م', "نون" to 'ن', "هاء" to 'ه',
+        "ها" to 'ه', "واو" to 'و', "ياء" to 'ي', "يا" to 'ي', "همزه" to 'ا', "همزة" to 'ا'
+    ).mapKeys { LocalCommands.normalize(it.key) }
+
+    private val englishLetterNames = mapOf(
+        "a" to 'a', "اي" to 'a', "b" to 'b', "بي" to 'b', "c" to 'c', "سي" to 'c',
+        "d" to 'd', "دي" to 'd', "e" to 'e', "ايي" to 'e', "f" to 'f', "اف" to 'f',
+        "g" to 'g', "جي" to 'g', "h" to 'h', "اتش" to 'h', "ايتش" to 'h',
+        "i" to 'i', "اياي" to 'i', "j" to 'j', "جيه" to 'j', "k" to 'k', "كي" to 'k',
+        "l" to 'l', "ال" to 'l', "m" to 'm', "ام" to 'm', "ايم" to 'm',
+        "n" to 'n', "ان" to 'n', "o" to 'o', "او" to 'o', "p" to 'p', "بيي" to 'p',
+        "q" to 'q', "كيو" to 'q', "r" to 'r', "ار" to 'r', "s" to 's', "اس" to 's',
+        "t" to 't', "تي" to 't', "u" to 'u', "يو" to 'u', "v" to 'v', "في" to 'v',
+        "w" to 'w', "دبليو" to 'w', "x" to 'x', "اكس" to 'x', "y" to 'y', "واي" to 'y',
+        "z" to 'z', "زد" to 'z', "زي" to 'z'
+    ).mapKeys { LocalCommands.normalize(it.key) }
+
+    /**
+     * يفك تهجئة الاسم: «M O H A M E D» أو «م ح م د» أو «ميم حا ميم دال»
+     * أو أسماء حروف إنجليزية منطوقة عربيًا («ايم او اتش…»). يعيد الاسم
+     * المجموع أو null إن لم تكن تهجئة (كلمتان فأكثر، كلها حروف مفردة/أسماؤها).
+     * كلمة «مسافة/space» تفصل بين الاسم الأول والأخير.
+     */
+    fun parseSpelledName(input: String): String? {
+        var text = input.trim()
+        // مقدّمات شائعة: «اسمه يتهجى…»، «التهجئة…»، «حرف حرف…»
+        val prefixes = listOf("اسمه يتهجى", "اسمها يتهجى", "يتهجى", "التهجئة", "تهجئة", "حرف حرف", "بالحروف")
+        val normWhole = LocalCommands.normalize(text)
+        for (p in prefixes) {
+            val np = LocalCommands.normalize(p)
+            if (normWhole.startsWith("$np ")) { text = normWhole.removePrefix("$np "); break }
+        }
+        val tokens = LocalCommands.normalize(text).split(" ").filter { it.isNotEmpty() }
+        if (tokens.size < 2) return null
+        val sb = StringBuilder()
+        var letters = 0
+        for (tok in tokens) {
+            when {
+                tok == "مسافه" || tok == "مسافة" || tok == "space" -> sb.append(' ')
+                tok.length == 1 && tok[0].isLetter() -> { sb.append(tok[0]); letters++ }
+                arabicLetterNames.containsKey(tok) -> { sb.append(arabicLetterNames[tok]); letters++ }
+                englishLetterNames.containsKey(tok) -> { sb.append(englishLetterNames[tok]); letters++ }
+                else -> return null
+            }
+        }
+        val joined = sb.toString().trim().replace(Regex("\\s+"), " ")
+        return if (letters >= 2 && joined.length >= 2) joined else null
+    }
+
+    // ───────────────────────── المطابقة (دوال نقية) ─────────────────────────
+
+    /** يبقي الحروف والأرقام والمسافات فقط بعد التطبيع العربي/اللاتيني. */
     internal fun key(s: String): String =
         LocalCommands.normalize(s).filter { it.isLetterOrDigit() || it == ' ' }
             .replace(Regex("\\s+"), " ").trim()
 
+    /** تطبيع اسم للمقارنة: «ال» التعريف، أبو/ابن، عبد الله/عبدالله، تكرار الحروف. */
+    internal fun nameKey(s: String): String {
+        val toks = key(s).split(" ").filter { it.isNotEmpty() }.map { stripAl(it) }
+        val merged = ArrayList<String>()
+        var i = 0
+        while (i < toks.size) {
+            when {
+                toks[i] == "عبد" && i + 1 < toks.size -> { merged.add("عبد" + toks[i + 1]); i += 2 }
+                toks[i] == "ابو" || toks[i] == "ابا" -> { merged.add("ابو"); i++ }
+                toks[i] == "ابن" || toks[i] == "بن" -> { merged.add("بن"); i++ }
+                else -> { merged.add(toks[i]); i++ }
+            }
+        }
+        return merged.joinToString(" ")
+    }
+
     private fun stripAl(t: String): String = if (t.length > 3 && t.startsWith("ال")) t.substring(2) else t
 
     private val KINSHIP: List<Set<String>> = listOf(
-        setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "ماميتي", "mom", "mother", "mama", "mum", "mommy"),
-        setOf("ابي", "ابوي", "بابا", "الوالد", "والدي", "ابويا", "بابي", "dad", "father", "papa", "daddy"),
-        setOf("اخوي", "اخي", "اخويا", "brother", "bro"),
-        setOf("اختي", "اختى", "sister", "sis"),
-        setOf("زوجتي", "حرمتي", "مرتي", "wife"),
-        setOf("زوجي", "رجلي", "husband")
-    )
+        setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "يما", "ماميتي", "mom", "mother", "mama", "mum", "mommy"),
+        setOf("ابي", "ابوي", "بابا", "الوالد", "والدي", "ابويا", "بابي", "يابا", "dad", "father", "papa", "daddy"),
+        setOf("اخوي", "اخي", "اخويا", "اخونا", "brother", "bro"),
+        setOf("اختي", "اختى", "اختنا", "sister", "sis"),
+        setOf("زوجتي", "حرمتي", "مرتي", "ام العيال", "wife"),
+        setOf("زوجي", "رجلي", "ابو العيال", "husband"),
+        setOf("خالو", "خالي", "uncle"),
+        setOf("عمو", "عمي", "uncle"),
+        setOf("خالتو", "خالتي", "aunt"),
+        setOf("عمتو", "عمتي", "aunt"),
+        setOf("جدي", "grandfather", "grandpa"),
+        setOf("جدتي", "حبوبه", "حبوبتي", "grandmother", "grandma")
+    ).map { group -> group.map { key(it) }.toSet() }
+
+    /**
+     * قاموس نطق أسماء شائعة عربي↔لاتيني (كل مجموعة صيغ للاسم نفسه).
+     * يغطي أسماء عربية محفوظة بالإنجليزية وأسماء إنجليزية منطوقة عربيًا.
+     */
+    private val NAME_EQUIVALENTS: List<Set<String>> = listOf(
+        setOf("محمد", "mohamed", "mohammed", "muhammad", "mohammad", "mohamad", "محمّد"),
+        setOf("احمد", "ahmed", "ahmad", "ahmet"),
+        setOf("محمود", "mahmoud", "mahmud"),
+        setOf("علي", "ali", "aly"),
+        setOf("عمر", "omar", "omer", "umar"),
+        setOf("خالد", "khalid", "khaled"),
+        setOf("حسن", "hassan", "hasan"),
+        setOf("حسين", "hussein", "hussain", "husain", "hossein"),
+        setOf("ابراهيم", "ibrahim", "ebraheem"),
+        setOf("يوسف", "yusuf", "yousef", "youssef", "joseph", "جوزيف"),
+        setOf("عثمان", "osman", "othman", "uthman", "usman"),
+        setOf("عبدالله", "abdullah", "abdalla", "abdallah"),
+        setOf("عبدالرحمن", "abdulrahman", "abdelrahman", "abdulrahman"),
+        setOf("سعيد", "said", "saeed", "sayeed"),
+        setOf("طارق", "tarek", "tariq"),
+        setOf("سامي", "sami", "samy"),
+        setOf("كريم", "karim", "kareem"),
+        setOf("نبيل", "nabil", "nabeel"),
+        setOf("وليد", "walid", "waleed"),
+        setOf("ياسر", "yasser", "yaser", "yasir"),
+        setOf("هشام", "hesham", "hisham"),
+        setOf("مصطفى", "mustafa", "mostafa"),
+        setOf("حامد", "hamid", "hamed"),
+        setOf("الطيب", "altayeb", "eltayeb", "tayeb", "الطيّب"),
+        setOf("الامين", "alamin", "elamin", "amin", "امين"),
+        setOf("الزبير", "alzubair", "zubair", "zubeir"),
+        setOf("الشريف", "alsharif", "sharif", "sherif"),
+        setOf("بشير", "bashir", "basheer"),
+        setOf("ناصر", "nasser", "naser", "nasir"),
+        setOf("فهد", "fahad", "fahd"),
+        setOf("سلمان", "salman"),
+        setOf("فيصل", "faisal", "faysal"),
+        setOf("ماجد", "majed", "majid"),
+        setOf("رامي", "rami", "ramy"),
+        setOf("زياد", "ziad", "ziyad"),
+        setOf("عمار", "ammar", "amar"),
+        setOf("بلال", "bilal", "belal"),
+        setOf("انس", "anas"),
+        setOf("ايمن", "ayman", "aiman"),
+        setOf("اشرف", "ashraf"),
+        setOf("جمال", "jamal", "gamal"),
+        setOf("كمال", "kamal"),
+        setOf("صلاح", "salah"),
+        setOf("عادل", "adel", "adil"),
+        setOf("حاتم", "hatem", "hatim"),
+        setOf("وسيم", "wassim", "wasim"),
+        setOf("فاطمه", "fatima", "fatimah", "fatma", "فاطمة"),
+        setOf("مريم", "mariam", "maryam", "mariam", "ماريام"),
+        setOf("سارة", "sarah", "sara", "ساره"),
+        setOf("نورة", "noura", "nora", "nura", "نوره"),
+        setOf("هند", "hind"),
+        setOf("هدى", "huda", "hoda", "هدي"),
+        setOf("خديجة", "khadija", "khadijah", "خديجه"),
+        setOf("عائشة", "aisha", "ayesha", "عايشه", "عائشه"),
+        setOf("زينب", "zainab", "zeinab", "zaynab"),
+        setOf("ريم", "reem", "rim"),
+        setOf("دانا", "dana"),
+        setOf("لينا", "lina", "leena", "lena"),
+        setOf("ليلى", "layla", "laila", "leila", "ليلي"),
+        setOf("منى", "mona", "muna", "مني"),
+        setOf("رنا", "rana"),
+        setOf("سلمى", "salma", "selma", "سلمي"),
+        setOf("اماني", "amani", "amany"),
+        setOf("ايمان", "iman", "eman"),
+        setOf("حنان", "hanan"),
+        setOf("وفاء", "wafaa", "wafa"),
+        setOf("سحر", "sahar"),
+        setOf("نادية", "nadia", "nadya", "ناديه"),
+        setOf("رشا", "rasha"),
+        setOf("دينا", "dina", "deena"),
+        setOf("هبة", "heba", "hiba", "هبه"),
+        // أسماء إنجليزية منطوقة عربيًا
+        setOf("جون", "john", "jon"),
+        setOf("مايكل", "michael", "mike", "مايك"),
+        setOf("ديفيد", "david"),
+        setOf("جيمس", "james", "jim", "جيم"),
+        setOf("ماري", "mary", "marie"),
+        setOf("انا", "anna", "ana", "anne", "آن", "ان"),
+        setOf("بيتر", "peter", "pete"),
+        setOf("بول", "paul"),
+        setOf("جورج", "george"),
+        setOf("كريس", "chris", "كريستوفر", "christopher"),
+        setOf("سام", "sam", "ساميول", "samuel"),
+        setOf("توم", "tom", "توماس", "thomas"),
+        setOf("ليزا", "lisa"),
+        setOf("جينيفر", "jennifer", "جين", "jen", "jenny"),
+        setOf("روبرت", "robert", "بوب", "bob", "rob"),
+        setOf("ويليام", "william", "بيل", "bill", "will"),
+        setOf("ريتشارد", "richard", "ريك", "rick"),
+        setOf("تشارلز", "charles", "تشارلي", "charlie"),
+        setOf("ادوارد", "edward", "اد", "ed"),
+        setOf("هنري", "henry"),
+        setOf("اليكس", "alex", "الكسندر", "alexander"),
+        setOf("كاتي", "katie", "kate", "كيت"),
+        setOf("جوليا", "julia", "جولي", "julie"),
+        setOf("صوفيا", "sophia", "sofia", "صوفي", "sophie"),
+        setOf("ايما", "emma"),
+        setOf("اوليفيا", "olivia"),
+        setOf("ليام", "liam"),
+        setOf("نوح", "noah"),
+        setOf("ادم", "adam", "آدم"),
+        setOf("ايفا", "eva", "ava", "ايفا"),
+        setOf("سارة جون", "sarah john")
+    ).map { group -> group.map { nameKey(it) }.toSet() }
+
+    private fun equivalentsOf(token: String): Set<String> {
+        val t = nameKey(token)
+        val out = LinkedHashSet<String>()
+        for (g in NAME_EQUIVALENTS) if (t in g) out.addAll(g)
+        for (g in KINSHIP) if (t in g) out.addAll(g)
+        return out
+    }
 
     private fun queryVariants(spoken: String): List<String> {
-        val q = key(spoken)
+        val spelled = parseSpelledName(spoken)
+        val q = nameKey(spelled ?: spoken)
         val out = LinkedHashSet<String>()
         if (q.isEmpty()) return emptyList()
         out.add(q)
@@ -115,16 +532,37 @@ object ContactResolver {
         if (first.length > 3 && (first.startsWith("ب") || first.startsWith("ل"))) {
             out.add((listOf(first.substring(1)) + toks.drop(1)).joinToString(" "))
         }
-        for (v in out.toList()) for (g in KINSHIP) if (v in g) out.addAll(g)
+        // بدائل كل كلمة (قرابة/نطق) مع إبقاء بقية الاسم
+        for (base in out.toList()) {
+            val bt = base.split(" ")
+            for (i in bt.indices) {
+                for (alt in equivalentsOf(bt[i])) {
+                    if (alt.contains(" ")) continue
+                    out.add((bt.take(i) + alt + bt.drop(i + 1)).joinToString(" "))
+                }
+            }
+            for (g in KINSHIP) if (base in g) out.addAll(g)
+        }
         return out.toList()
     }
 
     /** درجة تطابق اسم جهة الاتصال مع ما نطقه المستخدم: 0 (لا تطابق) إلى 100 (تطابق تام). */
     fun matchScore(contactName: String, spoken: String): Int {
-        val name = key(contactName)
+        val name = nameKey(contactName)
         if (name.isEmpty()) return 0
+        val variants = queryVariants(spoken)
         var best = 0
-        for (q in queryVariants(spoken)) best = maxOf(best, scoreOne(name, q))
+        for (q in variants) best = maxOf(best, scoreOne(name, q))
+        if (best >= 100) return best
+        // اسم جهة الاتصال نفسه قد يكون بصيغة نطق بديلة: جرّب بدائل كلماته أيضًا
+        val nToks = name.split(" ")
+        for (i in nToks.indices) {
+            for (alt in equivalentsOf(nToks[i])) {
+                if (alt.contains(" ")) continue
+                val altName = (nToks.take(i) + alt + nToks.drop(i + 1)).joinToString(" ")
+                for (q in variants) best = maxOf(best, scoreOne(altName, q))
+            }
+        }
         return best
     }
 
@@ -138,12 +576,10 @@ object ContactResolver {
         if (nn.startsWith("$qq ")) return 90
         if (qT.all { it in nT }) return 85
         if (qq.length >= 3 && nn.contains(qq)) return 70
-        // تقريبي: يعالج أخطاء التعرف على الكلام (مثلًا «احمد» ↔ «أحمد»، «خالد» ↔ «خالدد»)
         val whole = similarity(nn, qq)
         val tokenBest = if (qT.size == 1) nT.maxOf { similarity(it, qq) } else 0.0
         val sim = maxOf(whole, tokenBest)
         if (sim >= 0.75) return 40 + (sim * 20).toInt()
-        // عبر الأبجديات: «أحمد» ↔ «Ahmed» (كثيرون يحفظون الأسماء بالإنجليزية)
         val weakPlain = if (sim >= 0.6) 30 + ((sim - 0.6) * 50).toInt() else 0
         return maxOf(weakPlain, skeletonScore(nT, qT))
     }
@@ -151,7 +587,8 @@ object ContactResolver {
     private val AR_MAP = mapOf(
         'ب' to 'b', 'ت' to 't', 'ث' to 'T', 'ج' to 'j', 'ح' to 'h', 'خ' to 'x', 'د' to 'd', 'ذ' to 'T',
         'ر' to 'r', 'ز' to 'z', 'س' to 's', 'ش' to 'S', 'ص' to 's', 'ض' to 'd', 'ط' to 't', 'ظ' to 'z',
-        'غ' to 'g', 'ف' to 'f', 'ق' to 'q', 'ك' to 'k', 'ل' to 'l', 'م' to 'm', 'ن' to 'n', 'ه' to 'h'
+        'غ' to 'g', 'ف' to 'f', 'ق' to 'q', 'ك' to 'k', 'ل' to 'l', 'م' to 'm', 'ن' to 'n', 'ه' to 'h',
+        'ع' to 'E', 'ا' to 'a'
     )
     private val LAT_MAP = mapOf(
         'b' to 'b', 'c' to 'k', 'd' to 'd', 'f' to 'f', 'g' to 'g', 'h' to 'h', 'j' to 'j', 'k' to 'k',
@@ -159,9 +596,9 @@ object ContactResolver {
         'v' to 'f', 'x' to 'x', 'z' to 'z'
     )
 
-    /** هيكل الحروف الساكنة للكلمة (عربي أو لاتيني) مع إسقاط الحركات وحروف العلة. */
+    /** هيكل الحروف الساكنة للكلمة (عربي أو لاتيني) مع إسقاط حروف العلة. */
     internal fun skeletonWord(word: String): String {
-        val w = word.lowercase(java.util.Locale.ROOT)
+        val w = word.lowercase(Locale.ROOT)
         val out = StringBuilder()
         var i = 0
         while (i < w.length) {
@@ -170,12 +607,16 @@ object ContactResolver {
             var consumed = 1
             var emit: Char? = null
             when {
-                AR_MAP.containsKey(ch) -> emit = AR_MAP[ch]
-                ch == 'و' || ch == 'ي' -> if (i == 0) emit = if (ch == 'و') 'w' else 'y'
                 two == "kh" -> { emit = 'x'; consumed = 2 }
                 two == "sh" -> { emit = 'S'; consumed = 2 }
                 two == "th" || two == "dh" -> { emit = 'T'; consumed = 2 }
                 two == "gh" -> { emit = 'g'; consumed = 2 }
+                two == "ph" -> { emit = 'f'; consumed = 2 }
+                two == "ch" -> { emit = 'S'; consumed = 2 }
+                two == "ck" -> { emit = 'k'; consumed = 2 }
+                ch == 'ع' -> emit = 'E'
+                AR_MAP.containsKey(ch) && ch != 'ا' -> emit = AR_MAP[ch]
+                ch == 'و' || ch == 'ي' -> if (i == 0) emit = if (ch == 'و') 'w' else 'y'
                 LAT_MAP.containsKey(ch) -> emit = LAT_MAP[ch]
                 ch == 'w' || ch == 'y' -> if (i == 0) emit = ch
             }
@@ -189,15 +630,14 @@ object ContactResolver {
         val sk = tokens.map { skeletonWord(it) }.filter { it.isNotEmpty() }
         if (sk.isEmpty()) return emptyList()
         val full = sk.joinToString("")
-        // «ة» تُكتب «ه» بعد التطبيع وهي في الإنجليزية حرف علة: «نورة» ↔ Noura
         val noTrailingH = if (full.length > 2 && full.endsWith("h")) full.dropLast(1) else full
-        return listOf(full, noTrailingH).distinct()
+        val noAyn = full.replace("E", "")
+        return listOf(full, noTrailingH, noAyn, noAyn.removeSuffix("h")).distinct()
     }
 
     private fun skeletonScore(nameTokens: List<String>, queryTokens: List<String>): Int {
         val q = skeletonVariants(queryTokens)
         if (q.isEmpty()) return 0
-        // الاسم كاملًا، أو أي كلمة منه إذا كان المنطوق كلمة واحدة
         val names = ArrayList<List<String>>()
         names.add(skeletonVariants(nameTokens))
         if (queryTokens.size == 1) for (t in nameTokens) names.add(skeletonVariants(listOf(t)))
@@ -213,7 +653,7 @@ object ContactResolver {
         }
     }
 
-    /** أسماء من جهات الاتصال تُرسل كتلميح للتعرف على الكلام فيكتب الأسماء بشكل أدق. */
+    /** أسماء من جهات الاتصال تُرسل كتلميح للتعرف على الكلام (عربية ولاتينية). */
     fun sampleNames(context: Context, limit: Int = 25): List<String> {
         val cursor = try {
             context.contentResolver.query(
@@ -229,8 +669,7 @@ object ContactResolver {
         cursor.use { c ->
             while (c.moveToNext() && out.size < limit) {
                 val n = c.getString(0).orEmpty().filter { it.isLetter() || it == ' ' }.trim()
-                // الأسماء العربية فقط: تساعد Whisper على كتابتها
-                if (n.length in 2..20 && n.any { it in '\u0600'..'\u06FF' }) out.add(n)
+                if (n.length in 2..24 && n.any { it.isLetter() }) out.add(n)
             }
         }
         return out
@@ -272,4 +711,5 @@ object ContactResolver {
 
     private const val MIN_SCORE = 50
     private const val WEAK_MIN_SCORE = 30
+    private const val AMBIGUITY_MARGIN = 10
 }

@@ -51,3 +51,23 @@ class LocalCommandsTest {
         assertEquals(LocalCommands.Kind.AUTOSTART_OFF, LocalCommands.match("أوقف التشغيل التلقائي"))
     }
 }
+
+
+class SudaneseLocalCommandsTest {
+    @Test fun sudaneseTime() {
+        assertEquals(LocalCommands.Kind.TIME, LocalCommands.match("هسي الساعة كم؟"))
+        assertEquals(LocalCommands.Kind.TIME, LocalCommands.match("الساعة كم هسي"))
+        assertEquals(LocalCommands.Kind.TIME, LocalCommands.match("دلوقتي الساعة كام"))
+    }
+
+    @Test fun doesNotHijackSentencesMentioningClockOrBattery() {
+        assertNull(LocalCommands.match("رسل رسالة الساعة خمسة"))
+        assertNull(LocalCommands.match("اشتري بطارية جديدة"))
+        assertNull(LocalCommands.match("السلام عليكم ورحمة الله وبركاته كيف حالك اليوم يا أحمد"))
+    }
+
+    @Test fun normalizeLatinAccentsAndArabicDigits() {
+        assertEquals("jose 123", LocalCommands.normalize("José ١٢٣"))
+        assertEquals("+249912", LocalCommands.normalize("+249 912").replace(" ", ""))
+    }
+}

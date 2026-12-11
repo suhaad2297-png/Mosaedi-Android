@@ -14,6 +14,8 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.BatteryManager
 import android.os.Handler
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.os.Looper
 import android.provider.Settings
 import android.os.Bundle
@@ -37,6 +39,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.lang.ref.WeakReference
 
 class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsController.Listener, WavRecorder.Callback {
 
@@ -70,15 +73,32 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     /** إجراء ينتظر قول المستخدم «نعم». */
     private var pendingPlan: ActionExecutor.Plan? = null
+    private var pendingPlanExpiresAt = 0L
+    private var dialogueState: DialogueState? = null
+    private var pendingDangerous: ((Boolean) -> Unit)? = null
     /** إجراء ينتظر منح إذن من النظام ثم يُعاد تحضيره. */
     private var pendingPermissionAction: ActionRequest? = null
     private var listenAfterSpeak = false
+    private var micForegroundActive = false
+    private var lastSetupWarnAt = 0L
+    @Volatile private var deviceCommandRequestedAt = 0L
     private var usingRecorder = false
     private var serverSttOk = true
     private var noSpeechRetries = 0
 
+    private val screenOffReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            pendingPlan = null
+            pendingDangerous?.invoke(false); pendingDangerous = null
+            val st = dialogueState
+            dialogueState = null
+            if (st != null) ConversationDialogue.onLock(st)
+        }
+    }
+
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
+            ensureBackgroundService()
             beginListening()
         } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
             // رُفض نهائيًا ("لا تسأل مجددًا"): الحل الوحيد فتح إعدادات التطبيق
@@ -98,9 +118,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (!text.isNullOrBlank()) submit(text, fromVoice = true) else setState(AssistantState.IDLE)
     }
 
-    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        ensureBackgroundService()
+    }
 
-    private val startupPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    private val startupPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        ensureBackgroundService()
+        warnSetupIncomplete()
+    }
 
     private val actionPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val action = pendingPermissionAction
@@ -115,6 +140,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = WeakReference(this)
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
         db = ChatDb(this)
@@ -122,6 +148,23 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         tts = TtsController(this, this)
         recorder = WavRecorder(this)
         actions = ActionExecutor(this)
+        ActionExecutor.smsResultListener = { success, name ->
+            postUi {
+                localAnnounce(when (success) {
+                    true -> "تم إرسال الرسالة النصية إلى $name."
+                    false -> "ما قدرت أرسل الرسالة النصية إلى $name."
+                    null -> "ما تأكدت من وصول الرسالة النصية إلى $name."
+                })
+            }
+        }
+        MosaediAccessibilityService.dangerousActionConfirmer = { label, proceed ->
+            postUi {
+                pendingDangerous = proceed
+                localAnnounce("انتبه: الإجراء الجاي «$label» وقد يكون خطيرًا. قول أيوه للتأكيد، أو لا للإلغاء.")
+                listenAfterSpeak = true
+            }
+        }
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
         tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: Exception) { null }
 
         root = findViewById(R.id.root)
@@ -167,8 +210,10 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         }
 
         conversationId = prefs.currentConversationId
+        executor.execute { try { db.pruneOld() } catch (e: Exception) { /* تقليم احتفاظ اختياري */ } }
         loadConversation()
         setState(AssistantState.IDLE)
+        ScreenOnService.installNotificationListener(this)
         handleResultIntent(intent)
         handleAutoListenIntent(intent)
         ensureBackgroundService()
@@ -180,6 +225,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val flags = getSharedPreferences("mosaedi_flags", MODE_PRIVATE)
         if (flags.getBoolean("asked_permissions", false)) return
         val wanted = ArrayList<String>()
+        // الميكروفون أولًا: بدونه يفتح المساعد عند فتح القفل ثم يطلب الإذن بدل الاستماع
+        wanted.add(Manifest.permission.RECORD_AUDIO)
         wanted.add(Manifest.permission.READ_CONTACTS)
         wanted.add(Manifest.permission.CALL_PHONE)
         wanted.add(Manifest.permission.SEND_SMS)
@@ -189,11 +236,47 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (missing.isNotEmpty()) startupPermissions.launch(missing.toTypedArray())
     }
 
-    /** الخدمة الخلفية تعمل دائمًا حتى يطفئها المستخدم (بأمر صوتي أو من الإعدادات). */
-    private fun ensureBackgroundService() {
+    /**
+     * الخدمة الخلفية تعمل دائمًا حتى يطفئها المستخدم (بأمر صوتي أو من الإعدادات).
+     * تُعاد ضمانها عند كل onResume أيضًا: إذا قتلها النظام وبقي التطبيق في
+     * «الأخيرة» فلن يمر onCreate من جديد. الفشل يُسجَّل ويُعرض، لا يُبتلع.
+     */
+    private fun ensureBackgroundService(): Boolean {
         requestStartupPermissions()
+        if (!prefs.autoStart) return false
+        val ok = ScreenOnService.start(this)
+        if (!ok) {
+            DebugLog.add(this, "service", "تعذر ضمان الخدمة الخلفية من الواجهة")
+        }
+        return ok
+    }
+
+    /** تنبيه مرئي (مخنوق زمنيًا) إن نقص إعداد حرج لعمل الخلفية، مع زر للإعدادات. */
+    private fun warnSetupIncomplete() {
         if (!prefs.autoStart) return
-        try { ScreenOnService.start(this) } catch (e: Exception) { /* يظهر السبب في شاشة الإعدادات */ }
+        val now = System.currentTimeMillis()
+        if (now - lastSetupWarnAt < 60_000) return
+        val missing = ScreenOnService.criticalSetupMissing(this)
+        if (missing.isEmpty()) return
+        lastSetupWarnAt = now
+        Snackbar.make(root, "إعداد الخلفية ناقص: " + missing.joinToString("، "), Snackbar.LENGTH_LONG)
+            .setAction(getString(R.string.open_settings)) {
+                startActivity(Intent(this, SettingsActivity::class.java))
+            }.show()
+    }
+
+    private fun vibrate(ms: Long) {
+        try {
+            val v = getSystemService(Vibrator::class.java) ?: return
+            v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) { /* الاهتزاز مؤشر إضافي */ }
+    }
+
+    /** ترقية خدمة أمامية لنوع الميكروفون أثناء الاستماع فقط، مع مؤشر واضح. */
+    private fun setMicForeground(active: Boolean) {
+        if (micForegroundActive == active) return
+        micForegroundActive = active
+        ScreenOnService.setMicrophoneForeground(this, active)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -208,16 +291,30 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (i == null) return
         val r = i.getStringExtra(MosaediAccessibilityService.EXTRA_RESULT) ?: return
         i.removeExtra(MosaediAccessibilityService.EXTRA_RESULT)
-        if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(getString(R.string.act_wa_sent_confirmed))
+        val resultMsg = i.getStringExtra(MosaediAccessibilityService.EXTRA_RESULT_MESSAGE)
+        i.removeExtra(MosaediAccessibilityService.EXTRA_RESULT_MESSAGE)
+        if (r == MosaediAccessibilityService.RESULT_SENT) localAnnounce(resultMsg ?: getString(R.string.act_wa_sent_confirmed))
+        if (r == MosaediAccessibilityService.RESULT_FAILED) localAnnounce(resultMsg ?: "ما قدرت أنفذ الإجراء. جرّب تاني.")
         if (r == MosaediAccessibilityService.RESULT_LISTEN) {
-            resetToIdle()
-            requestListening()
+            // بدء الاستماع من Intent يشترط رمز جلسة داخليًا، أو أمر جهاز
+            // طلبه المستخدم بنفسه قبل قليل (مسار خدمة الوصول الحالي).
+            // نقطة ربط: على خدمة الوصول إرفاق EXTRA_SESSION_TOKEN مستقبلًا.
+            val tokenOk = prefs.consumeListenToken(i.getStringExtra(EXTRA_SESSION_TOKEN))
+            val recentDeviceCommand = System.currentTimeMillis() - deviceCommandRequestedAt < 90_000
+            i.removeExtra(EXTRA_SESSION_TOKEN)
+            if (tokenOk || recentDeviceCommand) {
+                resetToIdle()
+                requestListening()
+            } else {
+                DebugLog.add(this, "security", "رُفض بدء استماع من نتيجة دون رمز جلسة")
+            }
         }
     }
 
     /** يُفتح التطبيق تلقائيًا عند فتح قفل الشاشة: رحّب ثم استمع. */
     /** يعيد المساعد إلى حالة نظيفة مهما كانت حالته السابقة (خطأ، تفكير، نطق...) قبل بدء استماع جديد. */
     private fun resetToIdle() {
+        setMicForeground(false)
         recorder.cancel()
         usingRecorder = false
         voice.cancel()
@@ -230,6 +327,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun handleAutoListenIntent(i: Intent?) {
         if (i == null || !i.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) return
         i.removeExtra(EXTRA_AUTO_LISTEN)
+        // MainActivity مصدّرة: extra وحده لا يكفي لتشغيل الميكروفون.
+        // يلزم رمز جلسة داخلي أحادي الاستعمال تصدره ScreenOnService.
+        if (!prefs.consumeListenToken(i.getStringExtra(EXTRA_SESSION_TOKEN))) {
+            i.removeExtra(EXTRA_SESSION_TOKEN)
+            DebugLog.add(this, "security", "رُفض mosaedi_auto_listen دون رمز جلسة صالح")
+            return
+        }
+        i.removeExtra(EXTRA_SESSION_TOKEN)
         try { getSystemService(android.app.NotificationManager::class.java).cancel(ScreenOnService.ID_PROMPT) } catch (e: Exception) { /* تجاهل */ }
         resetToIdle()
         DebugLog.add(this, "auto", "فتح تلقائي: ترحيب ثم استماع")
@@ -244,6 +349,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     override fun onResume() {
         super.onResume()
+        ScreenOnService.noteMainForeground()
+        ensureBackgroundService()
+        warnSetupIncomplete()
         toolbarView.title = prefs.assistantName
         if (prefs.currentConversationId != conversationId) {
             conversationId = prefs.currentConversationId
@@ -253,6 +361,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     override fun onStop() {
+        setMicForeground(false)
         recorder.cancel()
         usingRecorder = false
         if (state == AssistantState.LISTENING) {
@@ -265,6 +374,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(screenOffReceiver) } catch (e: Exception) { }
+        MosaediAccessibilityService.dangerousActionConfirmer = null
+        ActionExecutor.smsResultListener = null
+        if (instance?.get() === this) instance = null
+        setMicForeground(false)
         recorder.cancel()
         tone?.release()
         voice.destroy()
@@ -315,7 +429,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun submit(text: String, fromVoice: Boolean) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        DebugLog.add(this, "سمع", clean + if (fromVoice) " (صوت)" else " (كتابة)")
+        DebugLog.add(this, "سمع", "طول=${clean.length} " + if (fromVoice) "(صوت)" else "(كتابة)")
+        setMicForeground(false)
         tts.stop()
         voice.cancel()
         recorder.cancel()
@@ -323,7 +438,22 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         lastWasVoice = fromVoice
         input.text = null
 
+        pendingDangerous?.let { proceed ->
+            when (Confirmation.parse(clean)) {
+                Confirmation.Answer.YES -> { pendingDangerous = null; proceed(true); localExchange(clean, "تمام، أكمل الإجراء."); return }
+                Confirmation.Answer.NO -> { pendingDangerous = null; proceed(false); localExchange(clean, "تمام، لغيت الإجراء."); return }
+                Confirmation.Answer.OTHER -> { localExchange(clean, "ما فهمت. قول أيوه للتأكيد، أو لا للإلغاء."); listenAfterSpeak = lastWasVoice; return }
+            }
+        }
+        dialogueState?.let { st ->
+            handleDialogue(clean, ConversationDialogue.onInput(st, clean, System.currentTimeMillis()))
+            return
+        }
         val plan = pendingPlan
+        if (plan != null && System.currentTimeMillis() > pendingPlanExpiresAt) {
+            pendingPlan = null
+            localAnnounce("انتهى وقت التأكيد، لغيت الطلب القديم.")
+        }
         if (plan != null) {
             pendingPlan = null
             when (Confirmation.parse(clean)) {
@@ -336,11 +466,37 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                     localExchange(clean, getString(R.string.act_cancelled))
                     return
                 }
-                Confirmation.Answer.OTHER -> Unit // أمر جديد: تجاهل الإجراء المعلّق
+                Confirmation.Answer.OTHER -> { pendingPlan = plan; localExchange(clean, "ما فهمت جوابك. " + plan.confirmText); listenAfterSpeak = lastWasVoice; return }
             }
         }
 
         noSpeechRetries = 0
+
+        // إشعار معلّق بانتظار إذن القراءة: «اقرأ الرسالة» / «منو الرسّل لي؟»
+        val pendingSender = MosaediNotificationListenerService.pendingSender()
+        if (pendingSender != null) {
+            val n = LocalCommands.normalize(clean)
+            val wantsRead = (n.contains("اقرا") || n.contains("اقرأ")) &&
+                (n.contains("رساله") || n.contains("اشعار") || n.contains("ها"))
+            val asksWho = n.contains("منو") && (n.contains("رسل") || n.contains("جديد"))
+            if (wantsRead) {
+                val text = MosaediNotificationListenerService.consumePendingText()
+                localExchange(clean, text ?: "لا يوجد نص في آخر إشعار.")
+                return
+            }
+            if (asksWho) {
+                val app = MosaediNotificationListenerService.pendingApp()?.displayName ?: ""
+                localExchange(clean, "آخر رسالة من $pendingSender في $app. قل: اقرأ الرسالة، لأقرأها لك.")
+                return
+            }
+        }
+
+        // نية محلية سودانية/عربية دون إنترنت قبل الذكاء الاصطناعي
+        val intent = CommandParser.parseIntent(clean)
+        if (intent != null) {
+            handleDialogue(clean, ConversationDialogue.start(intent, System.currentTimeMillis()))
+            return
+        }
 
         // التحكم بالجهاز: «ارجع»، «اقرأ الشاشة»، «اضغط على موافق»، «اكتب هنا ...»
         val device = CommandParser.parseDevice(clean)
@@ -393,6 +549,71 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         }
     }
 
+    private fun handleDialogue(userText: String, transition: DialogueTransition) {
+        dialogueState = transition.state
+        when (val e = transition.effect) {
+            is DialogueEffect.Ask -> { listenAfterSpeak = lastWasVoice; localExchange(userText, e.prompt) }
+            is DialogueEffect.ResolveContact -> {
+                val st = transition.state ?: return
+                executor.execute {
+                    val resolution = try { ContactResolver.findDetailed(this, e.spokenName, prefs) }
+                        catch (ex: Exception) { ContactResolver.Resolution.NotFound }
+                    postUi {
+                        if (dialogueState == st) handleDialogue(userText, ConversationDialogue.onContactResolution(st, resolution, System.currentTimeMillis()))
+                    }
+                }
+            }
+            is DialogueEffect.Execute -> executeResolved(userText, e.action)
+            is DialogueEffect.Cancelled -> if (e.prompt.isNotBlank()) localExchange(userText, e.prompt)
+            is DialogueEffect.Expired -> localExchange(userText, e.prompt)
+        }
+    }
+
+    private fun executeResolved(userText: String, resolved: ResolvedAction) {
+        when (val intent = resolved.intent) {
+            LocalIntent.AskTime -> localExchange(userText, spokenTime())
+            is LocalIntent.ReadNotifications -> {
+                val sender = MosaediNotificationListenerService.pendingSender()
+                val app = MosaediNotificationListenerService.pendingApp()
+                val wanted = intent.app?.id
+                if (sender == null) localExchange(userText, "ما في إشعارات جديدة من واتساب أو إيمو أو بوتيم.")
+                else if (wanted != null && app != null && app.name.lowercase() != wanted) localExchange(userText, "آخر إشعار من $sender في ${app.displayName}، مو من التطبيق اللي طلبته.")
+                else {
+                    val text = MosaediNotificationListenerService.consumePendingText()
+                    localExchange(userText, if (text.isNullOrBlank()) "آخر رسالة من $sender، وما فيها نص أقرأه." else "رسالة من $sender: $text")
+                }
+            }
+            is LocalIntent.OpenApp, is LocalIntent.PlayMedia -> {
+                val req = CommandParser.toActionRequest(intent)
+                if (req != null) startLocalAction(userText, req) else localExchange(userText, "ما قدرت أفتح المطلوب.")
+            }
+            is LocalIntent.Call, is LocalIntent.SendMessage -> {
+                val req = CommandParser.toActionRequest(intent)
+                val contact = resolved.contact
+                val number = resolved.e164 ?: resolved.phone?.number
+                if (req == null || contact == null || number.isNullOrBlank()) {
+                    localExchange(userText, "ما اكتملت بيانات الاتصال، لغيت الطلب عشان ما أنفذ لشخص خطأ.")
+                    return
+                }
+                val needed = when (req.type) {
+                    ActionExecutor.TYPE_CALL -> listOf(Manifest.permission.CALL_PHONE)
+                    ActionExecutor.TYPE_SMS -> listOf(Manifest.permission.SEND_SMS)
+                    else -> emptyList()
+                }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+                if (needed.isNotEmpty()) {
+                    pendingPermissionAction = req
+                    localAnnounce(getString(R.string.act_permission_needed))
+                    actionPermissions.launch(needed.toTypedArray())
+                    return
+                }
+                // التأكيد الكامل تم في الحوار؛ نفّذ بالرقم المحسوم نفسه دون إعادة حل الاسم
+                val plan = ActionExecutor.Plan(req, ContactResolver.Contact(contact.id, contact.displayName, number), "")
+                val outcome = actions.execute(plan)
+                localExchange(userText, outcome.message)
+            }
+        }
+    }
+
     /** يعمل على الخيط الخلفي. */
     private fun askAi(convId: Long, seq: Int) {
         try {
@@ -403,7 +624,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
             val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history, prefs.assistantName)
             val action = result.action
-            DebugLog.add(this, "ai", "action=${action?.type} contact='${action?.contact}' text='${action?.text?.take(40)}' reply='${result.reply.take(60)}'")
+            DebugLog.add(this, "ai", "action=${action?.type} replyLen=${result.reply.length}")
             if (action != null) {
                 prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked = false)
                 return
@@ -420,7 +641,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     /** يحضّر الإجراء (بحث جهات الاتصال...) على الخيط الخلفي ثم يطلب التأكيد من المستخدم. */
     private fun prepareActionOnWorker(convId: Long, seq: Int, action: ActionRequest, permissionAlreadyAsked: Boolean) {
         val preparedResult = actions.prepare(action)
-        DebugLog.add(this, "prepare", preparedResult.toString().take(200))
+        DebugLog.add(this, "prepare", preparedResult.javaClass.simpleName)
         when (val prepared = preparedResult) {
             is ActionExecutor.Prepared.Failed -> {
                 val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, prepared.message, isLocal = true)
@@ -457,6 +678,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                     postUi {
                         if (seq != requestSeq) return@postUi
                         pendingPlan = plan
+                        pendingPlanExpiresAt = System.currentTimeMillis() + 45_000L
                         listenAfterSpeak = lastWasVoice
                         deliverReply(m)
                     }
@@ -482,6 +704,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
             return
         }
+        deviceCommandRequestedAt = System.currentTimeMillis()
         requestSeq++
         setState(AssistantState.IDLE)
         executor.execute {
@@ -561,7 +784,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun ensureConversation(firstText: String): Long {
         val current = conversationId
         if (db.conversationExists(current)) return current
-        val id = db.createConversation(firstText.take(TITLE_LENGTH))
+        // عنوان عام بالتاريخ: لا نضع نص أول رسالة عنوانًا (حساسية أقل)
+        val title = "محادثة " + SimpleDateFormat("d MMMM، HH:mm", Locale("ar")).format(Date())
+        val id = db.createConversation(title)
         conversationId = id
         prefs.currentConversationId = id
         return id
@@ -698,14 +923,22 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private fun beginListening() {
         listenAfterSpeak = false
+        if (Net.isInCall(this)) {
+            showError(UiText.inCall())
+            return
+        }
+        setMicForeground(true)
+        vibrate(70)
         if (shouldUseServerStt()) {
             // نعمل عبر الخادم: يصلح على الأجهزة التي لا تحتوي خدمة تعرف على الكلام من Google
             usingRecorder = true
             setState(AssistantState.LISTENING)
             tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
             uiHandler.postDelayed({
-                if (state == AssistantState.LISTENING && usingRecorder && !recorder.isRecording) recorder.start()
-            }, 300)
+                if (state == AssistantState.LISTENING && usingRecorder && !recorder.isRecording) {
+                    recorder.start(prefs.silenceStopMs)
+                }
+            }, 180)
             return
         }
         if (voice.isAvailable()) {
@@ -717,10 +950,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar")
             }
             setState(AssistantState.LISTENING)
             speechFallback.launch(intent)
         } catch (e: ActivityNotFoundException) {
+            setMicForeground(false)
             showError(getString(R.string.err_speech_unavailable))
         }
     }
@@ -730,6 +965,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     override fun onRecordingFinished(wav: ByteArray?, heardSpeech: Boolean) {
+        setMicForeground(false)
+        vibrate(45)
         usingRecorder = false
         if (state != AssistantState.LISTENING) return
         tone?.startTone(ToneGenerator.TONE_PROP_ACK, 120)
@@ -750,7 +987,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint)
                 postUi {
                     if (seq != requestSeq) return@postUi
-                    DebugLog.add(this, "stt", "'$text' (wav=${wav.size / 1024}KB)")
+                    DebugLog.add(this, "stt", "طول النص=${text.length} (wav=${wav.size / 1024}KB)")
                     if (text.isBlank() || isHallucination(text)) {
                         retryListening(getString(R.string.err_didnt_understand))
                     } else {
@@ -789,9 +1026,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         statusText.text = getString(R.string.state_listening_partial, text)
     }
 
-    override fun onResult(text: String) { submit(text, fromVoice = true) }
+    override fun onResult(text: String) {
+        setMicForeground(false)
+        vibrate(45)
+        submit(text, fromVoice = true)
+    }
 
     override fun onError(kind: VoiceController.ErrorKind, code: Int) {
+        setMicForeground(false)
         if (kind == VoiceController.ErrorKind.PERMISSION) {
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
             return
@@ -807,6 +1049,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     override fun onInitResult(ready: Boolean, arabicAvailable: Boolean) {
         if (!ready) showError(getString(R.string.tts_init_failed))
         else if (!arabicAvailable) showError(getString(R.string.tts_no_arabic))
+    }
+
+    override fun onVolumeTooLow() {
+        statusText.text = "مستوى الصوت مكتوم؛ ارفع صوت الوسائط لتسمع الرد."
+        Snackbar.make(root, "مستوى الصوت مكتوم؛ ارفع صوت الوسائط.", Snackbar.LENGTH_LONG).show()
     }
 
     override fun onSpeakStart() {
@@ -863,23 +1110,53 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun enableAutoStart(): String {
         prefs.autoStart = true
         val overlay = ScreenOnService.overlayGranted(this)
+        val missing = ScreenOnService.criticalSetupMissing(this)
         postUi {
             if (Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-            try { ScreenOnService.start(this) } catch (e: Exception) { /* يظهر الخطأ في الإعدادات */ }
-            if (!overlay) {
+            val started = ScreenOnService.start(this)
+            if (!started) {
+                showError(getString(R.string.autostart_failed), getString(R.string.open_settings)) {
+                    startActivity(Intent(this, SettingsActivity::class.java))
+                }
+            } else if (!overlay) {
                 try {
                     startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 } catch (e: ActivityNotFoundException) { /* تجاهل */ }
             }
         }
-        return getString(if (overlay) R.string.autostart_on else R.string.autostart_need_overlay)
+        // لا إعلان نجاح كامل قبل اكتمال الإعداد
+        return when {
+            missing.isEmpty() -> getString(R.string.autostart_on)
+            !overlay -> getString(R.string.autostart_need_overlay)
+            else -> "فعّلت الخدمة، لكن ينقص: " + missing.joinToString("، ") +
+                ". أكملها من الإعدادات ← معالج إعداد الخلفية."
+        }
     }
 
     companion object {
         const val EXTRA_AUTO_LISTEN = "mosaedi_auto_listen"
+        /** رمز جلسة داخلي أحادي الاستعمال يرافق EXTRA_AUTO_LISTEN (انظر Prefs). */
+        const val EXTRA_SESSION_TOKEN = "mosaedi_session_token"
+
+        @Volatile private var instance: WeakReference<MainActivity>? = null
+
+        /**
+         * نقطة ربط إعلانات الإشعارات: إن كانت الواجهة حية تنطق الإعلان وتعيده
+         * في المحادثة وتعيد true؛ وإلا false ليتولى ScreenOnService الإشعار.
+         */
+        fun announceNotification(text: String): Boolean {
+            val activity = instance?.get() ?: return false
+            if (activity.isFinishing || activity.isDestroyed) return false
+            // لا نتكلم فوق المستخدم وهو يتحدث/ينتظر ردًا؛ يصل الإعلان كإشعار بدلًا من ذلك
+            if (activity.state == AssistantState.LISTENING || activity.state == AssistantState.THINKING) return false
+            activity.runOnUiThread {
+                if (!activity.isFinishing && !activity.isDestroyed) activity.localAnnounce(text)
+            }
+            return true
+        }
         private const val MAX_SILENT_RETRIES = 2
         private const val HISTORY_LIMIT = 20
         private const val TITLE_LENGTH = 40

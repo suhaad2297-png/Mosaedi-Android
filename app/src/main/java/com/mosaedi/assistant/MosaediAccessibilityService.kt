@@ -18,24 +18,267 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
+import java.text.Normalizer
 import java.util.Locale
 
 /**
- * خدمة وصول تعطي المساعد قدرة التحكم بالجهاز لمستخدم كفيف:
- *  1) واتساب: بعد فتح محادثة جاهزة النص تضغط «إرسال» (أو الاتصال الصوتي) خلال مهلة قصيرة بعد طلب مؤكَّد.
- *  2) أوامر الجهاز بطلب صريح من المستخدم: رجوع، الرئيسية، الأخيرة، الإشعارات، قراءة الشاشة، ضغط عنصر، كتابة نص، تمرير.
- *  3) تبقى حيّة في الخلفية وتلتقط فتح قفل الشاشة لتفتح المساعد.
- * لا ترسل شيئًا مما على الشاشة إلى أي خادم؛ القراءة تُنطق محليًا فقط.
+ * خدمة وصول تعطي المساعد قدرة التحكم بالجهاز لمستخدم كفيف، بطلب صريح مؤكَّد منه فقط:
+ *  1) محوّلات WhatsApp/imo/BOTIM: بحث عن المحادثة، تحقق من عنوانها (عربي أو لاتيني)
+ *     ومن نص حقل الكتابة قبل نقر «إرسال»، ونقر زر المكالمة الصوتية داخل المحادثة
+ *     لا مجرد فتح التطبيق. أي فشل يُعلَن صوتيًا بسبب واضح ولا يُنفَّذ شيء بصمت.
+ *  2) YouTube: اختيار نتيجة مطابقة لعنوان الطلب (لا أول نتيجة)، تجنّب الإعلانات
+ *     الموسومة، نقر «تخطي الإعلان» عند ظهوره، والتحقق من العنوان بعد الفتح.
+ *  3) أوامر جهاز: رجوع، رئيسية، أخيرة، فتح ستارة الإشعارات (دون قراءتها كمصدر
+ *     إشعارات؛ المصدر هو MosaediNotificationListenerService)، قراءة شاشة، نقر، كتابة، تمرير.
+ *  4) أمان: حظر حزم البنوك/المحافظ/المصادقة، رفض حقول كلمة المرور وشاشات OTP،
+ *     ورفض النقرات الخطرة (دفع/تحويل/حذف حساب/موافق) دون تأكيد إضافي عبر
+ *     [dangerousActionConfirmer] الذي يربطه MainActivity.
+ * لا يُرسَل أي محتوى شاشة إلى خادم، ولا يُسجَّل في سجل التشخيص.
  */
+
+/** تطبيق مراسلة مدعوم صراحة. لا تحويل لتطبيق آخر عند غيابه أو فشله. */
+enum class MessengerApp(val displayName: String, val packages: Set<String>) {
+    WHATSAPP("واتساب", setOf("com.whatsapp", "com.whatsapp.w4b")),
+    // imo الأساسي com.imo.android.imoim (موجود أصلًا في الكود/Manifest) ونسخة Lite إن وُجدت.
+    IMO("إيمو", setOf("com.imo.android.imoim", "com.imo.android.imoimlite")),
+    // BOTIM: الحزمة المعروفة im.thebot.messenger — غير مؤكدة من هذا الجهاز؛
+    // إن اختلفت على جهاز المستخدم سيفشل الفتح صراحة ولن يُفتح تطبيق آخر بدلًا منه.
+    BOTIM("بوتيم", setOf("im.thebot.messenger"))
+}
+
+enum class A11yTaskKind { SEND_MESSAGE, VOICE_CALL, PLAY_YOUTUBE }
+
+/**
+ * مهمة واحدة مؤكَّدة من المستخدم تنفذها خدمة الوصول داخل تطبيق آخر.
+ * [expectedNames] أسماء مقبولة لعنوان المحادثة (اسم جهة الاتصال كما هو محفوظ،
+ * عربيًا كان أو لاتينيًا)، و[expectedNumber] رقم بديل إن ظهر العنوان رقمًا.
+ */
+data class A11yTaskSpec(
+    val kind: A11yTaskKind,
+    val app: MessengerApp? = null,
+    val expectedNames: List<String> = emptyList(),
+    val expectedNumber: String = "",
+    val expectedText: String = "",
+    val query: String = "",
+    val timeoutMs: Long = 15_000L
+)
+
+/** قواعد أمان نقية قابلة للاختبار: حزم محظورة، مؤشرات OTP، نقرات خطرة. */
+object A11ySafety {
+
+    private val BLOCKED_EXACT = setOf(
+        "com.google.android.apps.walletnfcrel", // Google Wallet
+        "com.samsung.android.spay", // Samsung Pay
+        "com.google.android.apps.authenticator2", // Google Authenticator
+        "com.azure.authenticator",
+        "com.authy.authy",
+        "com.lastpass.lpandroid",
+        "com.onepassword.android",
+        "com.dashlane"
+    )
+
+    // كلمات في اسم الحزمة تدل على بنك/محفظة/مصادقة. قائمة غير شاملة بطبيعتها؛
+    // الحماية الأساسية أننا لا ننفذ إلا مهام مؤكدة داخل تطبيقات معروفة،
+    // وأن أوامر الجهاز العامة تُرفض في أي حزمة تبدو مالية.
+    private val BLOCKED_PACKAGE_KEYWORDS = listOf(
+        "bank", "banking", "wallet", "authenticator", "otp", "finance", "fintech"
+    )
+
+    fun isBlockedPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return true
+        val p = pkg.lowercase(Locale.ROOT)
+        if (p in BLOCKED_EXACT) return true
+        return BLOCKED_PACKAGE_KEYWORDS.any { p.contains(it) }
+    }
+
+    private val OTP_CUES = listOf(
+        "رمز التحقق", "كود التحقق", "رمز التاكيد", "رمز الدخول", "رمز لمرة واحدة",
+        "كلمة مرور لمرة واحدة", "verification code", "one-time code", "one time code",
+        "otp", "passcode"
+    ).map { LocalCommands.normalize(it) }
+
+    fun containsOtpCue(text: String): Boolean {
+        val n = LocalCommands.normalize(text)
+        if (n.isEmpty()) return false
+        val tokens = n.split(" ").toSet()
+        return OTP_CUES.any { cue -> if (cue.contains(" ")) n.contains(cue) else cue in tokens }
+    }
+
+    private val DANGEROUS_PHRASES = listOf(
+        "تاكيد الدفع", "ادفع الان", "ادفع", "تحويل", "حوالة", "حذف الحساب",
+        "موافق", "اوافق", "تاكيد العملية", "confirm payment", "pay now",
+        "transfer", "delete account", "approve", "confirm transfer"
+    ).map { LocalCommands.normalize(it) }
+
+    /** نقرة لا تُنفَّذ بأمر عام واحد؛ تحتاج تأكيدًا إضافيًا عبر الواجهة. */
+    fun isDangerousLabel(label: String): Boolean {
+        val n = LocalCommands.normalize(label)
+        if (n.isEmpty()) return false
+        if (n == "ok") return true
+        val tokens = n.split(" ").toSet()
+        return DANGEROUS_PHRASES.any { phrase ->
+            if (phrase.contains(" ")) n.contains(phrase) else phrase in tokens
+        }
+    }
+
+    /** شاشة لا تُقرأ ولا يُنقر/يُكتب فيها بأوامر عامة. */
+    fun isSensitiveScreen(pkg: String?, labels: List<String>, hasPasswordField: Boolean): Boolean {
+        if (pkg == "com.android.systemui") return true // ستارة الإشعارات/قفل الشاشة
+        if (isBlockedPackage(pkg)) return true
+        if (hasPasswordField) return true
+        return labels.any { containsOtpCue(it) }
+    }
+}
+
+/** مطابقة أسماء/عناوين نقية: تقبل العربي واللاتيني مع التطبيع وهيكل الحروف الساكنة. */
+object TitleMatching {
+
+    fun normalizeName(input: String): String {
+        // إزالة علامات اللاتيني (é -> e) قبل التطبيع العربي
+        val stripped = Normalizer.normalize(input, Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+        return LocalCommands.normalize(stripped)
+            .filter { it.isLetterOrDigit() || it == ' ' }
+            .replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun tokens(s: String): List<String> =
+        normalizeName(s).split(" ").filter { it.isNotEmpty() }
+
+    private fun stripAl(t: String): String =
+        if (t.length > 3 && t.startsWith("ال")) t.substring(2) else t
+
+    private fun skeletonVariants(word: String): Set<String> {
+        val s = ContactResolver.skeletonWord(word)
+        val noTrailingH = if (s.length > 2 && s.endsWith("h")) s.dropLast(1) else s
+        return setOf(s, noTrailingH).filter { it.length >= 2 }.toSet()
+    }
+
+    private fun tokenMatches(a: String, b: String): Boolean {
+        if (a == b || stripAl(a) == stripAl(b)) return true
+        return skeletonVariants(a).intersect(skeletonVariants(b)).isNotEmpty()
+    }
+
+    /**
+     * قوة مطابقة عنوان محادثة لاسم متوقع:
+     * 2 = تطابق تام/مجموعة كلمات متساوية (عربي أو لاتيني، مثل «أحمد محمد» و«Ahmed Mohamed»)،
+     * 1 = بادئة كلمات (مثل «Ahmed» لاسم «أحمد محمد»)، 0 = لا مطابقة.
+     */
+    fun nameMatchStrength(title: String, expected: String): Int {
+        val t = tokens(title)
+        val e = tokens(expected)
+        if (t.isEmpty() || e.isEmpty()) return 0
+        if (t.size == e.size && t.indices.all { tokenMatches(t[it], e[it]) }) return 2
+        if (t.toSet().size == e.toSet().size &&
+            e.all { et -> t.any { tokenMatches(it, et) } }
+        ) return 2
+        val shorter = minOf(t.size, e.size)
+        if ((0 until shorter).all { tokenMatches(t[it], e[it]) }) return 1
+        return 0
+    }
+
+    /** هل يطابق العنوان أي اسم متوقع أو الرقم المتوقع (إن ظهر العنوان رقم هاتف)؟ */
+    fun titleMatches(title: String, expectedNames: List<String>, expectedNumber: String = ""): Boolean {
+        if (expectedNames.any { nameMatchStrength(title, it) >= 1 }) return true
+        val titleDigits = title.filter { it.isDigit() }
+        val expectedDigits = expectedNumber.filter { it.isDigit() }
+        if (titleDigits.length >= 7 && expectedDigits.length >= 7) {
+            val tail = minOf(9, titleDigits.length, expectedDigits.length)
+            return titleDigits.takeLast(tail) == expectedDigits.takeLast(tail)
+        }
+        return false
+    }
+
+    private val HINT_TEXTS = setOf(
+        "اكتب رسالة", "اكتب رساله", "رسالة", "message", "type a message",
+        "اكتب هنا", "اكتب", "chat", "مراسلة"
+    ).map { normalizeName(it) }.toSet()
+
+    fun isHintOrEmpty(fieldText: String?): Boolean {
+        val n = normalizeName(fieldText.orEmpty())
+        return n.isEmpty() || n in HINT_TEXTS
+    }
+
+    /** نص الحقل هو النص المطلوب إرساله بالضبط (بعد تطبيع المسافات فقط). */
+    fun textMatches(fieldText: String?, expected: String): Boolean {
+        fun clean(s: String) = s.trim().replace(Regex("\\s+"), " ")
+        return clean(fieldText.orEmpty()) == clean(expected) && expected.isNotBlank()
+    }
+
+    /** نسبة كلمات الطلب الموجودة في عنوان مرشح (0..1)، مع مطابقة عربي/لاتيني. */
+    fun queryScore(query: String, candidate: String): Double {
+        val q = tokens(query).filter { it.length >= 2 }
+        if (q.isEmpty()) return 0.0
+        val c = tokens(candidate)
+        if (c.isEmpty()) return 0.0
+        val hits = q.count { qt -> c.any { tokenMatches(it, qt) } }
+        return hits.toDouble() / q.size
+    }
+
+    fun queryMatches(query: String, candidate: String): Boolean {
+        val q = tokens(query).filter { it.length >= 2 }
+        if (q.isEmpty()) return false
+        val score = queryScore(query, candidate)
+        // كلمة أو كلمتان: يلزم تطابق شبه كامل؛ ثلاث فأكثر: يجوز غياب كلمة واحدة
+        return if (q.size <= 2) score >= 0.99 else score >= (q.size - 1).toDouble() / q.size
+    }
+}
+
+/** اختيار نتيجة YouTube نقية: مطابقة للعنوان، لا أول نتيجة، وتجنّب الإعلان الموسوم. */
+object YoutubePick {
+
+    data class Candidate(val label: String, val isAd: Boolean, val top: Int)
+
+    private val AD_WORDS = setOf("اعلان", "اعلانات", "ad", "ads", "sponsored", "ممول")
+    private val AD_SPLIT = Regex("[^\\p{L}\\p{N}]+")
+
+    fun isAdLabel(label: String): Boolean =
+        TitleMatching.normalizeName(label).split(AD_SPLIT).any { it in AD_WORDS }
+
+    /**
+     * فهرس أفضل نتيجة مطابقة لعنوان الطلب وليست إعلانًا، أو -1 إن لم توجد.
+     * عند التعادل تُختار الأعلى على الشاشة. طلب فارغ (مسار قديم فقط) يختار أول غير إعلان.
+     */
+    fun pickIndex(query: String, candidates: List<Candidate>): Int {
+        val usable = candidates.withIndex().filter { !it.value.isAd && !isAdLabel(it.value.label) }
+        if (usable.isEmpty()) return -1
+        if (query.isBlank()) return usable.minByOrNull { it.value.top }?.index ?: -1
+        val matching = usable.filter { TitleMatching.queryMatches(query, it.value.label) }
+        if (matching.isEmpty()) return -1
+        return matching.maxWithOrNull(
+            compareBy<IndexedValue<Candidate>> { TitleMatching.queryScore(query, it.value.label) }
+                .thenBy { -it.value.top }
+        )?.index ?: -1
+    }
+}
+
 class MosaediAccessibilityService : AccessibilityService() {
 
+    /** واجهة قديمة؛ المفضّل [expect] مع [A11yTaskSpec] للتحقق من الاسم والنص. */
     enum class Task { SEND, CALL, PLAY }
 
+    private enum class Stage {
+        NAVIGATE, SEARCH_FIELD, SEARCH_RESULTS, COMPOSE, VERIFY_SENT,
+        CALL_BUTTON, CALL_CHOOSE, YT_RESULTS, YT_WATCH
+    }
+
     private val main = Handler(Looper.getMainLooper())
-    private var lastAttempt = 0L
-    private var callStage = 0
-    private var callStageAt = 0L
     private var unlockReceiver: BroadcastReceiver? = null
+
+    private var spec: A11yTaskSpec? = null
+    private var stage: Stage = Stage.NAVIGATE
+    private var deadline = 0L
+    private var stageAt = 0L
+    private var lastAttempt = 0L
+    private var searchClicked = false
+    private var rowClicked = false
+    private var menuClicked = false
+    private var sendClickedAt = 0L
+    private var callClickedAt = 0L
+    private var ytScrolls = 0
+    private var ytStartedAt = 0L
+    private var adAnnounced = false
+    private var clickedVideoLabel = ""
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -46,6 +289,10 @@ class MosaediAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         registerUnlockReceiver()
+        pendingSpec?.let { p ->
+            if (SystemClock.elapsedRealtime() <= p.second) begin(p.first)
+            pendingSpec = null
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -81,24 +328,37 @@ class MosaediAccessibilityService : AccessibilityService() {
         unlockReceiver = null
     }
 
-    // ───────────── واتساب: إرسال/اتصال تلقائي ─────────────
+    // ───────────── محرك المهام ─────────────
 
-    /** يفحص الشاشة كل نصف ثانية: الاعتماد على أحداث النافذة وحدها غير كافٍ لأن واتساب قد يتوقف عن إصدارها. */
     private val poller = object : Runnable {
         override fun run() {
-            if (task == null) return
+            if (spec == null) return
             attempt()
-            if (task != null) main.postDelayed(this, 500)
+            if (spec != null) main.postDelayed(this, 500)
         }
     }
 
-    fun startPolling() {
+    fun begin(taskSpec: A11yTaskSpec) {
+        spec = taskSpec
+        stage = if (taskSpec.kind == A11yTaskKind.PLAY_YOUTUBE) Stage.YT_RESULTS else Stage.NAVIGATE
+        deadline = SystemClock.elapsedRealtime() + taskSpec.timeoutMs.coerceIn(5_000L, 20_000L)
+        stageAt = SystemClock.elapsedRealtime()
+        ytStartedAt = stageAt
+        searchClicked = false
+        rowClicked = false
+        menuClicked = false
+        sendClickedAt = 0L
+        callClickedAt = 0L
+        ytScrolls = 0
+        adAnnounced = false
+        clickedVideoLabel = ""
         main.removeCallbacks(poller)
         main.postDelayed(poller, 700)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        attempt()
+        // لا نقرأ أي محتوى من الحدث نفسه؛ الفحص يتم من الشجرة عند وجود مهمة مؤكدة فقط
+        if (spec != null) attempt()
     }
 
     override fun onInterrupt() {}
@@ -109,7 +369,7 @@ class MosaediAccessibilityService : AccessibilityService() {
     private var volDownDown = false
     private var comboRunnable: Runnable? = null
 
-    /** اضغط زري الصوت (رفع + خفض) معًا لمدة ثانية لاستدعاء المساعد في أي وقت. لا نستهلك الحدث فيبقى الصوت يعمل كالمعتاد. */
+    /** اضغط زري الصوت معًا ثانية لاستدعاء المساعد. لا نستهلك الحدث فيبقى الصوت يعمل. */
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false
@@ -132,155 +392,405 @@ class MosaediAccessibilityService : AccessibilityService() {
     }
 
     private fun attempt() {
-        val t = task ?: return
+        val s = spec ?: return
         val now = SystemClock.elapsedRealtime()
         if (now > deadline) {
-            // لم ننجح: سجّل ما على الشاشة لنعرف أسماء العناصر الحقيقية في هذا الجهاز
-            if (!(t == Task.PLAY && playStage == 1)) {
-                DebugLog.add(this, "a11y", "انتهت المهلة task=$t شاشة=[" + readScreen(25) + "]")
-            }
-            task = null
-            callStage = 0
-            playStage = 0
+            fail(timeoutMessage(s))
             return
         }
-        if (now - lastAttempt < 250) return
+        if (now - lastAttempt < 300) return
         lastAttempt = now
-
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString() ?: return
-        val packageOk = if (t == Task.PLAY) pkg.contains("youtube") else pkg.startsWith("com.whatsapp")
-        if (!packageOk) return
-
-        when (t) {
-            Task.SEND -> if (click(findById(root, "$pkg:id/send") ?: findByDescription(root, SEND_WORDS))) {
-                DebugLog.add(this, "a11y", "ضغطت إرسال")
-                task = null
-                main.postDelayed({ returnToApp(RESULT_SENT) }, 900)
-            }
-            Task.CALL -> attemptCall(root, now)
-            Task.PLAY -> {
-                if (playStage == 0) {
-                    if (clickFirstVideo(root)) {
-                        DebugLog.add(this, "a11y", "ضغطت أول نتيجة (غير إعلان) في يوتيوب")
-                        playStage = 1
-                        deadline = SystemClock.elapsedRealtime() + 25_000L
-                    }
-                } else {
-                    // قد يبدأ إعلان قبل المقطع: اضغط «تخطي» عند ظهوره
-                    val skip = findLabelWithin(root, listOf("تخطي", "skip"), emptyList())
-                    if (skip != null && click(skip)) {
-                        DebugLog.add(this, "a11y", "تخطيت إعلانًا")
-                        task = null
-                        playStage = 0
-                    }
-                }
-            }
+        if (A11ySafety.isBlockedPackage(pkg) && pkg != packageName) {
+            fail("توقفت لأن الشاشة الحالية تطبيق بنك أو محفظة أو تحقق. لن أقرأها ولن أنفذ فيها شيئًا.")
+            return
+        }
+        when (s.kind) {
+            A11yTaskKind.PLAY_YOUTUBE -> attemptYoutube(s, root, pkg, now)
+            else -> attemptMessenger(s, root, pkg, now)
         }
     }
 
-    private fun attemptCall(root: AccessibilityNodeInfo, now: Long) {
-        if (callStage == 0) {
-            val btn = findLabelWithin(root, VOICE_CALL_HINTS, listOf("video", "فيديو"))
-                ?: findLabelWithin(root, listOf("call", "اتصال"), listOf("video", "فيديو"))
-            if (btn != null && click(btn)) {
-                callStage = 1
-                callStageAt = now
-                DebugLog.add(this, "a11y", "ضغطت زر الاتصال")
-            }
-        } else {
-            // نافذة التأكيد التي يعرضها واتساب أحيانًا
-            val confirm = findExactLabel(root, CONFIRM_CALL_WORDS)
-            if (confirm != null && click(confirm)) {
-                DebugLog.add(this, "a11y", "أكدت المكالمة")
-                task = null; callStage = 0
-            } else if (now - callStageAt > 5_000) {
-                task = null; callStage = 0
-            }
+    private fun timeoutMessage(s: A11yTaskSpec): String = when {
+        s.kind == A11yTaskKind.PLAY_YOUTUBE && stage == Stage.YT_WATCH ->
+            "فتحت يوتيوب لكن لم أتأكد أن المقطع المطلوب يعمل: ${s.query}."
+        s.kind == A11yTaskKind.PLAY_YOUTUBE ->
+            "لم أجد في يوتيوب نتيجة مطابقة لطلبك: ${s.query}. لم أشغّل شيئًا."
+        stage == Stage.VERIFY_SENT ->
+            "ضغطت زر الإرسال في ${s.app?.displayName} لكن لم أتأكد أن الرسالة وصلت. تحقق بنفسك أو حاول مرة أخرى."
+        stage == Stage.CALL_CHOOSE ->
+            "فتحت محادثة ${displayContact(s)} في ${s.app?.displayName} وضغطت زر الاتصال، لكن لم أتأكد أن المكالمة بدأت."
+        s.kind == A11yTaskKind.VOICE_CALL ->
+            "لم أستطع بدء مكالمة ${s.app?.displayName} مع ${displayContact(s)}. ربما تغيّرت واجهة التطبيق. لم أتصل بأحد."
+        else ->
+            "لم أستطع إرسال الرسالة إلى ${displayContact(s)} في ${s.app?.displayName}. لم تُرسل الرسالة."
+    }
+
+    private fun displayContact(s: A11yTaskSpec): String =
+        s.expectedNames.firstOrNull()?.takeIf { it.isNotBlank() } ?: "الشخص المطلوب"
+
+    private fun clearTask() {
+        spec = null
+        main.removeCallbacks(poller)
+    }
+
+    /** فشل صريح منطوق + عودة للمساعد برسالة؛ لا فشل صامت أبدًا. */
+    private fun fail(message: String) {
+        val s = spec
+        clearTask()
+        DebugLog.add(this, "a11y", "فشل task=${s?.kind} app=${s?.app} stage=$stage")
+        speakThen(message) { returnToApp(RESULT_FAILED, message) }
+    }
+
+    private fun succeedSend(s: A11yTaskSpec) {
+        clearTask()
+        val message = "تم إرسال الرسالة إلى ${displayContact(s)} عبر ${s.app?.displayName}."
+        DebugLog.add(this, "a11y", "أُرسلت رسالة app=${s.app}")
+        speakThen(message) { returnToApp(RESULT_SENT, message) }
+    }
+
+    // ───────────── محوّلات المراسلة ─────────────
+
+    private fun attemptMessenger(s: A11yTaskSpec, root: AccessibilityNodeInfo, pkg: String, now: Long) {
+        val app = s.app ?: run { fail("لم يُحدَّد تطبيق المراسلة."); return }
+        if (pkg !in app.packages) return // التطبيق ما زال يُفتح، أو شاشة نظام؛ المهلة تحسم
+        if (hasLabel(root, NOT_REGISTERED_HINTS)) {
+            fail("يبدو أن ${displayContact(s)} غير مسجّل في ${app.displayName} بهذا الرقم. لم أرسل ولم أتصل.")
+            return
+        }
+        when (stage) {
+            Stage.NAVIGATE -> navigate(s, root, now)
+            Stage.SEARCH_FIELD -> searchField(s, root)
+            Stage.SEARCH_RESULTS -> searchResults(s, root)
+            Stage.COMPOSE -> compose(s, root, pkg)
+            Stage.VERIFY_SENT -> verifySent(s, root, now)
+            Stage.CALL_BUTTON -> callButton(s, root)
+            Stage.CALL_CHOOSE -> callChoose(s, root, now)
+            else -> Unit
         }
     }
 
-    private fun top(n: AccessibilityNodeInfo): Int {
-        val r = Rect()
-        n.getBoundsInScreen(r)
-        return r.top
+    private fun navigate(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        if (titleVerified(s, root)) {
+            stage = if (s.kind == A11yTaskKind.SEND_MESSAGE) Stage.COMPOSE else Stage.CALL_BUTTON
+            stageAt = now
+            return
+        }
+        if (rowClicked) {
+            // نقرنا صف محادثة لكن العنوان لا يطابق: لا نكمل في محادثة شخص آخر
+            if (now - stageAt > 4_000) {
+                fail("فتحت محادثة لا يطابق عنوانها ${displayContact(s)}، فتوقفت ولم أنفذ شيئًا.")
+            }
+            return
+        }
+        if (s.expectedNames.isEmpty()) {
+            // مسار قديم بلا اسم متوقع: نثق أن الرابط فتح المحادثة الصحيحة
+            stage = if (s.kind == A11yTaskKind.SEND_MESSAGE) Stage.COMPOSE else Stage.CALL_BUTTON
+            stageAt = now
+            return
+        }
+        // لسنا داخل المحادثة بعد (قائمة محادثات imo/BOTIM مثلًا): ابحث عن الشخص
+        if (!searchClicked) {
+            val searchBtn = findByHints(root, SEARCH_HINTS, emptyList())
+            if (searchBtn != null && click(searchBtn)) {
+                searchClicked = true
+                stage = Stage.SEARCH_FIELD
+                stageAt = now
+                return
+            }
+            // أو صف محادثة ظاهر أصلًا يطابق الاسم بقوة
+            if (clickMatchingRow(s, root)) return
+        }
     }
 
-    /** يضغط أول نتيجة فيديو **ليست إعلانًا** في يوتيوب ليبدأ التشغيل. */
-    private fun clickFirstVideo(root: AccessibilityNodeInfo): Boolean {
-        val ads = ArrayList<Rect>()
-        collectAdRects(root, ads, 0)
-        val cards = ArrayList<AccessibilityNodeInfo>()
-        collectClickable(root, cards, 0)
-        val candidates = ArrayList<Pair<AccessibilityNodeInfo, Int>>()
-        for (n in cards) {
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            // صفوف النتائج كبيرة وتقع تحت شريط البحث؛ نتجاهل الأزرار الصغيرة وشريط التنقل
-            if (r.top < 250 || r.height() < 180) continue
-            // أي صف يحوي كلمة «إعلان» هو إعلان
-            if (ads.any { it.centerY() in r.top..r.bottom }) continue
-            candidates.add(Pair(n, r.top))
+    private fun searchField(s: A11yTaskSpec, root: AccessibilityNodeInfo) {
+        val name = s.expectedNames.firstOrNull() ?: run { fail("لا يوجد اسم للبحث عنه."); return }
+        val field = findEditable(root) ?: return
+        if (field.isPassword) { fail("حقل البحث حقل كلمة مرور، توقفت."); return }
+        val current = field.text?.toString().orEmpty()
+        if (TitleMatching.normalizeName(current) == TitleMatching.normalizeName(name)) {
+            stage = Stage.SEARCH_RESULTS
+            stageAt = SystemClock.elapsedRealtime()
+            return
         }
-        candidates.sortBy { it.second }
-        for (c in candidates) if (click(c.first)) return true
+        if (setFieldText(field, name)) {
+            stage = Stage.SEARCH_RESULTS
+            stageAt = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun searchResults(s: A11yTaskSpec, root: AccessibilityNodeInfo) {
+        if (titleVerified(s, root)) {
+            stage = if (s.kind == A11yTaskKind.SEND_MESSAGE) Stage.COMPOSE else Stage.CALL_BUTTON
+            stageAt = SystemClock.elapsedRealtime()
+            return
+        }
+        clickMatchingRow(s, root)
+    }
+
+    /**
+     * ينقر صف محادثة/جهة يطابق الاسم بقوة. عند تعدد مطابقات قوية مختلفة يفشل
+     * صراحة بدل التخمين. يعيد true إن نقر أو فشل نهائيًا.
+     */
+    private fun clickMatchingRow(s: A11yTaskSpec, root: AccessibilityNodeInfo): Boolean {
+        val strong = LinkedHashMap<String, AccessibilityNodeInfo>()
+        val prefix = LinkedHashMap<String, AccessibilityNodeInfo>()
+        for (node in collectNodes(root)) {
+            if (!node.isVisibleToUser || node.isEditable) continue
+            for (label in rawLabels(node)) {
+                // تجاهل تسميات الحاويات الطويلة؛ صف المحادثة يحمل الاسم وحده تقريبًا
+                val maxExpectedTokens = s.expectedNames.maxOfOrNull {
+                    TitleMatching.normalizeName(it).split(" ").size
+                } ?: 1
+                if (TitleMatching.normalizeName(label).split(" ").size > maxExpectedTokens + 2) continue
+                val strength = s.expectedNames.maxOfOrNull { TitleMatching.nameMatchStrength(label, it) } ?: 0
+                val key = TitleMatching.normalizeName(label)
+                if (strength >= 2) strong.putIfAbsent(key, node)
+                else if (strength == 1) prefix.putIfAbsent(key, node)
+            }
+        }
+        val candidates = if (strong.isNotEmpty()) strong else prefix
+        if (candidates.isEmpty()) return false
+        if (candidates.size > 1) {
+            fail("وجدت أكثر من محادثة باسم مشابه لـ ${displayContact(s)} في ${s.app?.displayName}، فلم أختر أيًّا منها. قل الاسم كاملًا.")
+            return true
+        }
+        val node = candidates.values.first()
+        if (click(node)) {
+            rowClicked = true
+            stage = Stage.NAVIGATE
+            stageAt = SystemClock.elapsedRealtime()
+            return true
+        }
         return false
     }
 
-    /** مواضع أي عنصر مكتوب عليه «إعلان / Ad / Sponsored». */
-    private fun collectAdRects(node: AccessibilityNodeInfo?, out: MutableList<Rect>, depth: Int) {
-        if (node == null || depth > 30) return
-        if (node.isVisibleToUser) {
-            val isAd = labelsOf(node).any { label -> label.split(AD_SPLIT).any { it in AD_WORDS } }
-            if (isAd) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                out.add(r)
+    private fun compose(s: A11yTaskSpec, root: AccessibilityNodeInfo, pkg: String) {
+        if (!titleVerified(s, root)) {
+            fail("عنوان المحادثة لا يطابق ${displayContact(s)}، فلم أرسل الرسالة.")
+            return
+        }
+        val field = findEditable(root) ?: return
+        if (field.isPassword) { fail("حقل الكتابة حقل كلمة مرور، توقفت ولم أرسل."); return }
+        if (s.expectedText.isNotBlank() && !TitleMatching.textMatches(field.text?.toString(), s.expectedText)) {
+            // اكتب النص المؤكد ثم تحقق منه في الجولة التالية قبل أي نقر إرسال
+            setFieldText(field, s.expectedText)
+            return
+        }
+        if (s.expectedText.isBlank() && TitleMatching.isHintOrEmpty(field.text?.toString())) return
+        // تحقق أخير من العنوان والنص معًا قبل النقر مباشرة
+        if (!titleVerified(s, root)) {
+            fail("تغيّر عنوان المحادثة قبل الإرسال، فتوقفت ولم أرسل.")
+            return
+        }
+        val sendBtn = findById(root, "$pkg:id/send")
+            ?: findByHints(root, SEND_HINTS, emptyList(), exactOnly = true)
+            ?: return
+        if (click(sendBtn)) {
+            sendClickedAt = SystemClock.elapsedRealtime()
+            stage = Stage.VERIFY_SENT
+            deadline = maxOf(deadline, sendClickedAt + 5_000L)
+        }
+    }
+
+    private fun verifySent(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        val field = findEditable(root)
+        val fieldCleared = field == null || TitleMatching.isHintOrEmpty(field.text?.toString())
+        val bubbleVisible = s.expectedText.isNotBlank() &&
+            collectNodes(root).any { node ->
+                !node.isEditable && rawLabels(node).any { it.trim() == s.expectedText.trim() }
+            }
+        if (fieldCleared && (bubbleVisible || now - sendClickedAt > 1_500)) {
+            succeedSend(s)
+            return
+        }
+        if (now - sendClickedAt > 5_000) fail(timeoutMessage(s))
+    }
+
+    private fun callButton(s: A11yTaskSpec, root: AccessibilityNodeInfo) {
+        if (!titleVerified(s, root)) {
+            fail("عنوان المحادثة لا يطابق ${displayContact(s)}، فلم أتصل.")
+            return
+        }
+        // زر مكالمة صوتية صريح أولًا، ثم زر اتصال عام (قد يفتح خيار صوتي/فيديو)
+        val btn = findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
+            ?: findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+        if (btn != null && click(btn)) {
+            callClickedAt = SystemClock.elapsedRealtime()
+            stage = Stage.CALL_CHOOSE
+            deadline = maxOf(deadline, callClickedAt + 10_000L)
+            return
+        }
+        if (!menuClicked) {
+            val menu = findByHints(root, MENU_HINTS, emptyList(), exactOnly = true)
+            if (menu != null && click(menu)) {
+                menuClicked = true
+                return
             }
         }
-        for (i in 0 until node.childCount) collectAdRects(node.getChild(i), out, depth + 1)
+        // لا زر معروف: ننتظر حتى المهلة ثم نفشل صراحة؛ لا نقر أعمى بإحداثيات ثابتة
     }
 
-    private fun collectClickable(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
-        if (node == null || depth > 30) return
-        if (node.isClickable && node.isVisibleToUser) out.add(node)
-        for (i in 0 until node.childCount) collectClickable(node.getChild(i), out, depth + 1)
+    private fun callChoose(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        if (hasLabel(root, CALL_ACTIVE_HINTS)) {
+            clearTask()
+            DebugLog.add(this, "a11y", "بدأت مكالمة app=${s.app}")
+            speakThen("بدأ الاتصال بـ ${displayContact(s)} عبر ${s.app?.displayName}.", null)
+            return
+        }
+        // قائمة اختيار: صوتي لا فيديو أبدًا
+        val voiceOption = findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
+        if (voiceOption != null && click(voiceOption)) {
+            callClickedAt = now
+            return
+        }
+        // نافذة تأكيد مكالمة: «اتصال/Call» فقط، ولا ننقر «موافق/OK» أبدًا
+        val confirm = findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+        if (confirm != null && now - callClickedAt > 600 && click(confirm)) {
+            callClickedAt = now
+            return
+        }
+        if (now - callClickedAt > 10_000) fail(timeoutMessage(s))
     }
 
-    /** أول عنصر ظاهر يحوي أحد الكلمات ولا يحوي أيًّا من المستبعدة (مقارنة بعد التطبيع). */
-    private fun findLabelWithin(node: AccessibilityNodeInfo?, include: List<String>, exclude: List<String>, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        if (node.isVisibleToUser) {
-            val inc = include.map { LocalCommands.normalize(it) }
-            val exc = exclude.map { LocalCommands.normalize(it) }
-            val hit = labelsOf(node).any { l -> inc.any { l.contains(it) } && exc.none { l.contains(it) } }
-            if (hit) return node
+    /**
+     * عنوان المحادثة في أعلى الشاشة يطابق الاسم المتوقع (عربي/لاتيني) أو الرقم.
+     * بلا اسم متوقع (مسار قديم) يُعدّ متحققًا.
+     */
+    private fun titleVerified(s: A11yTaskSpec, root: AccessibilityNodeInfo): Boolean {
+        if (s.expectedNames.isEmpty() && s.expectedNumber.isBlank()) return true
+        val screenH = resources.displayMetrics.heightPixels
+        val limit = (screenH * 0.25f).toInt()
+        for (node in collectNodes(root)) {
+            if (!node.isVisibleToUser || node.isEditable) continue
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.top > limit || r.height() > screenH / 6) continue
+            for (label in rawLabels(node)) {
+                if (TitleMatching.titleMatches(label, s.expectedNames, s.expectedNumber)) return true
+                // وصف رأس المحادثة قد يجمع الاسم والحالة: «أحمد، متصل الآن»
+                val head = label.split(',', '،', '\n').firstOrNull().orEmpty()
+                if (head.isNotBlank() && TitleMatching.titleMatches(head, s.expectedNames, s.expectedNumber)) return true
+            }
         }
-        for (i in 0 until node.childCount) {
-            val found = findLabelWithin(node.getChild(i), include, exclude, depth + 1)
-            if (found != null) return found
-        }
-        return null
+        return false
     }
 
-    private fun findExactLabel(node: AccessibilityNodeInfo?, words: Set<String>, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        if (node.isVisibleToUser && labelsOf(node).any { it in words }) return node
-        for (i in 0 until node.childCount) {
-            val found = findExactLabel(node.getChild(i), words, depth + 1)
-            if (found != null) return found
+    // ───────────── YouTube ─────────────
+
+    private fun attemptYoutube(s: A11yTaskSpec, root: AccessibilityNodeInfo, pkg: String, now: Long) {
+        if (!pkg.contains("youtube")) return
+        when (stage) {
+            Stage.YT_RESULTS -> youtubeResults(s, root, now)
+            Stage.YT_WATCH -> youtubeWatch(s, root, now)
+            else -> Unit
         }
-        return null
+    }
+
+    private fun youtubeResults(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        val adRects = ArrayList<Rect>()
+        for (node in collectNodes(root)) {
+            if (node.isVisibleToUser && rawLabels(node).any { YoutubePick.isAdLabel(it) }) {
+                val r = Rect(); node.getBoundsInScreen(r); adRects.add(r)
+            }
+        }
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        val candidates = ArrayList<YoutubePick.Candidate>()
+        for (node in collectNodes(root)) {
+            if (!node.isClickable || !node.isVisibleToUser) continue
+            val label = rawLabels(node).maxByOrNull { it.length }.orEmpty()
+            if (label.length < 3) continue
+            val r = Rect(); node.getBoundsInScreen(r)
+            if (r.top < 120 || r.height() < 60) continue // شريط بحث/أزرار صغيرة
+            val isAd = YoutubePick.isAdLabel(label) ||
+                adRects.any { it.centerY() in r.top..r.bottom }
+            nodes.add(node)
+            candidates.add(YoutubePick.Candidate(label, isAd, r.top))
+        }
+        val pick = YoutubePick.pickIndex(s.query, candidates)
+        if (pick >= 0 && click(nodes[pick])) {
+            clickedVideoLabel = candidates[pick].label
+            stage = Stage.YT_WATCH
+            stageAt = now
+            // مهلة إضافية لظهور زر تخطي الإعلان والتحقق من العنوان
+            deadline = now + 40_000L
+            DebugLog.add(this, "a11y", "اخترت نتيجة يوتيوب مطابقة للطلب")
+            return
+        }
+        if (pick < 0 && ytScrolls < 2 && now - ytStartedAt > 4_000L * (ytScrolls + 1)) {
+            if (scrollForward(root)) ytScrolls++
+        }
+        // لا نتيجة مطابقة: لا ننقر أول نتيجة؛ المهلة تفشل صراحة
+    }
+
+    private fun youtubeWatch(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        // مطابقة تامة حتى لا ننقر نص عدّاد «سيتم التخطي بعد…» أو مشغّل الفيديو
+        val skip = findByHints(root, SKIP_HINTS, emptyList(), exactOnly = true)
+        if (skip != null && click(skip)) {
+            DebugLog.add(this, "a11y", "تخطيت إعلان يوتيوب")
+            adAnnounced = false
+            return
+        }
+        val adPresent = collectNodes(root).any { node ->
+            node.isVisibleToUser && rawLabels(node).any { YoutubePick.isAdLabel(it) }
+        }
+        if (adPresent && !adAnnounced && now - stageAt > 3_000) {
+            adAnnounced = true
+            speakThen("يوجد إعلان في يوتيوب لا يمكن تخطيه الآن. سيبدأ المقطع بعده، وسأضغط تخطي إن ظهر الزر.", null)
+            return
+        }
+        if (adPresent) return
+        val titleOk = s.query.isBlank() ||
+            TitleMatching.queryMatches(s.query, clickedVideoLabel) ||
+            collectNodes(root).any { node ->
+                node.isVisibleToUser && rawLabels(node).any { TitleMatching.queryMatches(s.query, it) }
+            }
+        val playerOk = hasLabel(root, PLAYER_HINTS)
+        if (titleOk && (playerOk || now - stageAt > 6_000)) {
+            clearTask()
+            speakThen("بدأ تشغيل: ${s.query.ifBlank { clickedVideoLabel }}", null)
+            return
+        }
+        if (now - stageAt > 40_000) {
+            fail("فتحت يوتيوب لكن لم أتأكد أن المقطع المطلوب يعمل: ${s.query}.")
+        }
+    }
+
+    private fun scrollForward(root: AccessibilityNodeInfo): Boolean {
+        val node = findScrollable(root) ?: return false
+        return node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
     }
 
     // ───────────── التحكم بالجهاز ─────────────
 
-    /** ينفذ أمرًا على الشاشة الحالية (التطبيق الذي خلف المساعد)، ثم ينطق النتيجة ويعيد المساعد للاستماع. */
+    /** ينفذ أمرًا على الشاشة الحالية بطلب صريح، ثم ينطق النتيجة ويعيد المساعد للاستماع. */
     fun runDevice(kind: CommandParser.Device, arg: String) {
+        // نقرة خطرة: لا تنفيذ دون تأكيد إضافي عبر واجهة يربطها MainActivity
+        if (kind == CommandParser.Device.CLICK && A11ySafety.isDangerousLabel(arg)) {
+            val confirmer = dangerousActionConfirmer
+            if (confirmer == null) {
+                speakThen("لن أضغط «$arg» دون تأكيد إضافي، لأنه قد يكون دفعًا أو تحويلًا أو حذفًا.") {
+                    returnToApp(RESULT_LISTEN)
+                }
+                return
+            }
+            confirmer(arg) { approved ->
+                if (!approved) {
+                    speakThen("تم الإلغاء، لم أضغط «$arg».") { returnToApp(RESULT_LISTEN) }
+                } else {
+                    val ack = try { clickLabel(arg, allowDangerous = true) }
+                    catch (e: Exception) { getString(R.string.dev_failed) }
+                    speakThen(ack) { returnToApp(RESULT_LISTEN) }
+                }
+            }
+            return
+        }
         val ack = try { performDevice(kind, arg) } catch (e: Exception) { getString(R.string.dev_failed) }
+        // فتح ستارة الإشعارات لا يعني قراءتها؛ الإشعارات تُقرأ من خدمة الإشعارات فقط
         val describeAfter = when (kind) {
             CommandParser.Device.BACK, CommandParser.Device.HOME, CommandParser.Device.RECENTS,
-            CommandParser.Device.NOTIFICATIONS, CommandParser.Device.CLICK,
+            CommandParser.Device.CLICK,
             CommandParser.Device.SCROLL_DOWN, CommandParser.Device.SCROLL_UP -> true
             else -> false
         }
@@ -288,7 +798,6 @@ class MosaediAccessibilityService : AccessibilityService() {
             speakThen(ack) { returnToApp(RESULT_LISTEN) }
             return
         }
-        // انتظر استقرار الشاشة الجديدة ثم صفها للمستخدم
         main.postDelayed({
             val screen = readScreen(SHORT_READ_ITEMS)
             speakThen(if (screen.isEmpty()) ack else ack + " " + getString(R.string.dev_screen_prefix) + " " + screen) {
@@ -297,22 +806,42 @@ class MosaediAccessibilityService : AccessibilityService() {
         }, 900)
     }
 
-    private fun performDevice(kind: CommandParser.Device, arg: String): String = when (kind) {
-        CommandParser.Device.BACK -> global(GLOBAL_ACTION_BACK, R.string.dev_back)
-        CommandParser.Device.HOME -> global(GLOBAL_ACTION_HOME, R.string.dev_home)
-        CommandParser.Device.RECENTS -> global(GLOBAL_ACTION_RECENTS, R.string.dev_recents)
-        CommandParser.Device.NOTIFICATIONS -> global(GLOBAL_ACTION_NOTIFICATIONS, R.string.dev_notifications)
-        CommandParser.Device.LOCK ->
-            if (Build.VERSION.SDK_INT >= 28) global(GLOBAL_ACTION_LOCK_SCREEN, R.string.dev_lock)
-            else getString(R.string.dev_lock_unsupported)
-        CommandParser.Device.READ -> {
-            val text = readScreen(LONG_READ_ITEMS)
-            if (text.isEmpty()) getString(R.string.dev_screen_empty) else getString(R.string.dev_screen_prefix) + " " + text
+    private fun performDevice(kind: CommandParser.Device, arg: String): String {
+        val root = rootInActiveWindow
+        val pkg = root?.packageName?.toString()
+        val sensitive = root != null && isSensitive(root, pkg)
+        val guarded = kind in setOf(
+            CommandParser.Device.READ, CommandParser.Device.CLICK, CommandParser.Device.TYPE,
+            CommandParser.Device.SCROLL_DOWN, CommandParser.Device.SCROLL_UP
+        )
+        if (guarded && sensitive) {
+            return "هذه شاشة حساسة (بنك أو محفظة أو رمز تحقق أو كلمة مرور)، لن أقرأها ولن أنفذ فيها شيئًا."
         }
-        CommandParser.Device.SCROLL_DOWN -> scroll(true)
-        CommandParser.Device.SCROLL_UP -> scroll(false)
-        CommandParser.Device.CLICK -> clickLabel(arg)
-        CommandParser.Device.TYPE -> typeText(arg)
+        return when (kind) {
+            CommandParser.Device.BACK -> global(GLOBAL_ACTION_BACK, R.string.dev_back)
+            CommandParser.Device.HOME -> global(GLOBAL_ACTION_HOME, R.string.dev_home)
+            CommandParser.Device.RECENTS -> global(GLOBAL_ACTION_RECENTS, R.string.dev_recents)
+            CommandParser.Device.NOTIFICATIONS -> global(GLOBAL_ACTION_NOTIFICATIONS, R.string.dev_notifications)
+            CommandParser.Device.LOCK ->
+                if (Build.VERSION.SDK_INT >= 28) global(GLOBAL_ACTION_LOCK_SCREEN, R.string.dev_lock)
+                else getString(R.string.dev_lock_unsupported)
+            CommandParser.Device.READ -> {
+                val text = readScreen(LONG_READ_ITEMS)
+                if (text.isEmpty()) getString(R.string.dev_screen_empty)
+                else getString(R.string.dev_screen_prefix) + " " + text
+            }
+            CommandParser.Device.SCROLL_DOWN -> scroll(true)
+            CommandParser.Device.SCROLL_UP -> scroll(false)
+            CommandParser.Device.CLICK -> clickLabel(arg, allowDangerous = false)
+            CommandParser.Device.TYPE -> typeText(arg)
+        }
+    }
+
+    private fun isSensitive(root: AccessibilityNodeInfo, pkg: String?): Boolean {
+        val nodes = collectNodes(root)
+        val hasPassword = nodes.any { it.isPassword && it.isVisibleToUser }
+        val labels = nodes.flatMap { rawLabels(it) }
+        return A11ySafety.isSensitiveScreen(pkg, labels, hasPassword)
     }
 
     private fun global(action: Int, doneRes: Int): String =
@@ -320,6 +849,7 @@ class MosaediAccessibilityService : AccessibilityService() {
 
     private fun readScreen(limit: Int): String {
         val root = rootInActiveWindow ?: return ""
+        if (isSensitive(root, root.packageName?.toString())) return ""
         val items = ArrayList<String>()
         collect(root, items, limit, 0)
         return items.joinToString("، ")
@@ -327,76 +857,51 @@ class MosaediAccessibilityService : AccessibilityService() {
 
     private fun collect(node: AccessibilityNodeInfo?, out: MutableList<String>, limit: Int, depth: Int) {
         if (node == null || out.size >= limit || depth > 30) return
-        if (node.isVisibleToUser) {
+        if (node.isVisibleToUser && !node.isPassword) {
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val s = if (text.isNotEmpty()) text else desc
-            if (s.isNotEmpty() && s !in out) out.add(s.take(120))
+            if (s.isNotEmpty() && s !in out && !A11ySafety.containsOtpCue(s)) out.add(s.take(120))
         }
         for (i in 0 until node.childCount) collect(node.getChild(i), out, limit, depth + 1)
     }
 
-    private fun labelsOf(node: AccessibilityNodeInfo): List<String> =
-        listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
-            .map { LocalCommands.normalize(it) }
-            .filter { it.isNotEmpty() }
-
-    private fun findLabel(node: AccessibilityNodeInfo?, target: String, exact: Boolean, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        if (node.isVisibleToUser) {
-            val hit = labelsOf(node).any { if (exact) it == target else it.contains(target) }
-            if (hit) return node
-        }
-        for (i in 0 until node.childCount) {
-            val found = findLabel(node.getChild(i), target, exact, depth + 1)
-            if (found != null) return found
-        }
-        return null
-    }
-
-    private fun clickLabel(label: String): String {
+    private fun clickLabel(label: String, allowDangerous: Boolean): String {
         val target = LocalCommands.normalize(label)
         if (target.isEmpty()) return getString(R.string.dev_failed)
+        if (!allowDangerous && A11ySafety.isDangerousLabel(label)) {
+            return "لن أضغط «$label» دون تأكيد إضافي."
+        }
         val root = rootInActiveWindow ?: return getString(R.string.dev_failed)
+        if (isSensitive(root, root.packageName?.toString())) {
+            return "هذه شاشة حساسة، لن أنفذ فيها شيئًا."
+        }
         val node = findLabel(root, target, true) ?: findLabel(root, target, false)
             ?: return getString(R.string.dev_not_found, label)
-        return if (click(node)) getString(R.string.dev_clicked, label) else getString(R.string.dev_not_found, label)
-    }
-
-    private fun findScrollable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        if (node.isScrollable && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val found = findScrollable(node.getChild(i), depth + 1)
-            if (found != null) return found
-        }
-        return null
+        if (node.isPassword) return "لن أنفذ شيئًا في حقل كلمة مرور."
+        return if (click(node)) getString(R.string.dev_clicked, label)
+        else getString(R.string.dev_not_found, label)
     }
 
     private fun scroll(forward: Boolean): String {
         val node = findScrollable(rootInActiveWindow) ?: return getString(R.string.dev_cannot_scroll)
-        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        return if (node.performAction(action)) getString(R.string.dev_scrolled) else getString(R.string.dev_cannot_scroll)
-    }
-
-    private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        if (node.isEditable && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val found = findEditable(node.getChild(i), depth + 1)
-            if (found != null) return found
-        }
-        return null
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        return if (node.performAction(action)) getString(R.string.dev_scrolled)
+        else getString(R.string.dev_cannot_scroll)
     }
 
     private fun typeText(text: String): String {
         if (text.isBlank()) return getString(R.string.dev_failed)
         val root = rootInActiveWindow ?: return getString(R.string.dev_failed)
+        if (isSensitive(root, root.packageName?.toString())) {
+            return "هذه شاشة حساسة، لن أكتب فيها شيئًا."
+        }
         val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root)
             ?: return getString(R.string.dev_no_field)
-        val args = Bundle()
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        return if (field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) getString(R.string.dev_typed)
+        if (field.isPassword) return "لن أكتب في حقل كلمة مرور."
+        if (A11ySafety.containsOtpCue(text)) return "لن أكتب رموز تحقق."
+        return if (setFieldText(field, text)) getString(R.string.dev_typed)
         else getString(R.string.dev_no_field)
     }
 
@@ -451,76 +956,198 @@ class MosaediAccessibilityService : AccessibilityService() {
         if (r != TextToSpeech.SUCCESS) finishSpeech()
     }
 
-    // ───────────── مساعدات ─────────────
+    // ───────────── مساعدات الشجرة ─────────────
 
-    private fun findById(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? =
-        root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull { it.isVisibleToUser }
+    private fun collectNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30 || out.size > 2000) return
+            out.add(node)
+            for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return out
+    }
 
-    private fun findByDescription(node: AccessibilityNodeInfo?, words: Set<String>): AccessibilityNodeInfo? {
-        if (node == null) return null
-        val d = node.contentDescription?.toString()?.trim()?.lowercase()
-        if (d != null && d in words && node.isVisibleToUser) return node
+    private fun rawLabels(node: AccessibilityNodeInfo): List<String> =
+        listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+            .map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun normalizedLabels(node: AccessibilityNodeInfo): List<String> =
+        rawLabels(node).map { LocalCommands.normalize(it) }.filter { it.isNotEmpty() }
+
+    private fun hasLabel(root: AccessibilityNodeInfo, hints: List<String>): Boolean {
+        val normalizedHints = hints.map { LocalCommands.normalize(it) }
+        return collectNodes(root).any { node ->
+            node.isVisibleToUser && normalizedLabels(node).any { label ->
+                normalizedHints.any { label.contains(it) }
+            }
+        }
+    }
+
+    /**
+     * أول عنصر ظاهر تسميته تحوي أحد التلميحات ولا تحوي مستبعدًا.
+     * [exactOnly] للمطابقة التامة (أزرار إرسال/اتصال) حتى لا ننقر عنصرًا عابرًا.
+     */
+    private fun findByHints(
+        root: AccessibilityNodeInfo,
+        include: List<String>,
+        exclude: List<String>,
+        exactOnly: Boolean = false
+    ): AccessibilityNodeInfo? {
+        val inc = include.map { LocalCommands.normalize(it) }
+        val exc = exclude.map { LocalCommands.normalize(it) }
+        val matches = collectNodes(root).filter { node ->
+            node.isVisibleToUser && !node.isEditable && !node.isPassword &&
+                normalizedLabels(node).any { label ->
+                    val included = if (exactOnly) label in inc else inc.any { label.contains(it) }
+                    included && exc.none { label.contains(it) }
+                }
+        }
+        return matches.minWithOrNull(
+            compareBy<AccessibilityNodeInfo> { if (hasClickableAncestor(it)) 0 else 1 }
+                .thenBy { boundsHeight(it) }
+        )
+    }
+
+    private fun hasClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        while (n != null) {
+            if (n.isClickable) return true
+            n = n.parent
+        }
+        return false
+    }
+
+    private fun boundsHeight(node: AccessibilityNodeInfo): Int {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        return r.height()
+    }
+
+    private fun findLabel(node: AccessibilityNodeInfo?, target: String, exact: Boolean, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 30) return null
+        if (node.isVisibleToUser && !node.isPassword) {
+            val hit = normalizedLabels(node).any { if (exact) it == target else it.contains(target) }
+            if (hit) return node
+        }
         for (i in 0 until node.childCount) {
-            val found = findByDescription(node.getChild(i), words)
+            val found = findLabel(node.getChild(i), target, exact, depth + 1)
             if (found != null) return found
         }
         return null
     }
 
+    private fun findById(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? =
+        root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull { it.isVisibleToUser }
+
+    private fun findScrollable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 30) return null
+        if (node.isScrollable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val found = findScrollable(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        collectNodes(root).firstOrNull { it.isEditable && it.isVisibleToUser && !it.isPassword }
+
+    private fun setFieldText(field: AccessibilityNodeInfo, text: String): Boolean {
+        if (field.isPassword) return false
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /** نقر عبر ACTION_CLICK فقط؛ لا إحداثيات بكسل ثابتة ولا نقر أعمى. */
     private fun click(node: AccessibilityNodeInfo?): Boolean {
         var n = node
         while (n != null && !n.isClickable) n = n.parent
-        return n?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        if (n == null || !n.isEnabled || !n.isVisibleToUser || n.isPassword) return false
+        return n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
-    private fun returnToApp(result: String) {
+    private fun returnToApp(result: String, message: String = "") {
         try {
             startActivity(
                 Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra(EXTRA_RESULT, result)
+                    .putExtra(EXTRA_RESULT_MESSAGE, message)
             )
         } catch (e: Exception) {
-            // قد يمنع النظام فتح التطبيق من الخلفية
+            // قد يمنع النظام فتح التطبيق من الخلفية؛ النتيجة نُطقت أصلًا
         }
     }
 
     companion object {
         const val EXTRA_RESULT = "mosaedi_result"
+        /** رسالة عربية جاهزة للنطق/العرض مع [RESULT_FAILED] و[RESULT_SENT]. */
+        const val EXTRA_RESULT_MESSAGE = "mosaedi_result_message"
         const val RESULT_SENT = "wa_sent"
+        const val RESULT_FAILED = "action_failed"
         const val RESULT_LISTEN = "listen_again"
         private const val SHORT_READ_ITEMS = 12
         private const val LONG_READ_ITEMS = 40
 
         @Volatile var instance: MosaediAccessibilityService? = null
             private set
-        @Volatile private var task: Task? = null
-        @Volatile private var deadline = 0L
+        @Volatile private var pendingSpec: Pair<A11yTaskSpec, Long>? = null
 
-        private val SEND_WORDS = setOf("send", "إرسال", "ارسال")
-        private val VOICE_CALL_HINTS = listOf("voice call", "audio call", "اتصال صوتي", "مكالمة صوتية", "مكالمه صوتيه", "صوتي")
-        private val PLAY_HINTS = listOf("play video", "تشغيل الفيديو", "مشاهدة الفيديو")
-        private val CONFIRM_CALL_WORDS = setOf("call", "اتصال", "اتصل", "مكالمة", "موافق", "ok", "start call").map { LocalCommands.normalize(it) }.toSet()
-        private val AD_WORDS = setOf("اعلان", "اعلانات", "ad", "ads", "sponsored", "ممول")
-        private val AD_SPLIT = Regex("[^\\p{L}\\p{N}]+")
-        @Volatile private var playStage = 0
+        /**
+         * تأكيد إضافي للنقرات الخطرة. على MainActivity تعيينه ليَسأل المستخدم
+         * «هل أنت متأكد؟» ثم يستدعي الرد مرة واحدة. إن بقي null تُرفض النقرة.
+         */
+        @Volatile var dangerousActionConfirmer: ((label: String, proceed: (Boolean) -> Unit) -> Unit)? = null
 
-        /** يطلب من الخدمة تنفيذ خطوة واحدة في واتساب خلال مهلة قصيرة. */
-        fun expect(t: Task, timeoutMs: Long = 20_000L) {
-            playStage = 0
-            task = t
-            deadline = SystemClock.elapsedRealtime() + timeoutMs
-            instance?.startPolling()
+        private val SEARCH_HINTS = listOf("بحث", "ابحث", "search")
+        private val SEND_HINTS = listOf("إرسال", "ارسال", "send")
+        private val CALL_HINTS = listOf("اتصال", "اتصل", "مكالمة", "call")
+        private val VOICE_CALL_HINTS = listOf(
+            "اتصال صوتي", "مكالمة صوتية", "مكالمه صوتيه", "voice call", "audio call"
+        )
+        private val VIDEO_WORDS = listOf("فيديو", "video")
+        private val MENU_HINTS = listOf("المزيد من الخيارات", "more options", "خيارات إضافية")
+        private val SKIP_HINTS = listOf("تخطي الإعلان", "تخطي الاعلان", "skip ad", "skip ads", "تخطي", "skip")
+        private val CALL_ACTIVE_HINTS = listOf(
+            "إنهاء المكالمة", "انهاء المكالمه", "end call", "جارٍ الاتصال", "جار الاتصال",
+            "calling", "ringing", "يرن", "مكالمة جارية", "مكالمه جاريه"
+        )
+        private val PLAYER_HINTS = listOf("إيقاف مؤقت", "ايقاف مؤقت", "pause", "تشغيل", "play")
+        private val NOT_REGISTERED_HINTS = listOf(
+            "غير موجود على واتساب", "ليس على واتساب", "not on whatsapp",
+            "الرقم غير مسجل", "not registered", "غير مسجل في"
+        )
+
+        /** يطلب تنفيذ مهمة مؤكدة داخل تطبيق آخر خلال مهلتها (افتراضيًا 15 ثانية). */
+        fun expect(taskSpec: A11yTaskSpec) {
+            val inst = instance
+            if (inst != null) inst.begin(taskSpec)
+            else pendingSpec = Pair(
+                taskSpec,
+                SystemClock.elapsedRealtime() + taskSpec.timeoutMs.coerceIn(5_000L, 20_000L)
+            )
         }
 
-        /** هل الخدمة تعمل الآن فعلًا (متصلة بالنظام)؟ */
+        /** واجهة قديمة بلا تحقق من اسم/نص؛ لا تستخدمها لمسارات جديدة. */
+        fun expect(t: Task, timeoutMs: Long = 15_000L) {
+            val taskSpec = when (t) {
+                Task.SEND -> A11yTaskSpec(A11yTaskKind.SEND_MESSAGE, MessengerApp.WHATSAPP, timeoutMs = timeoutMs)
+                Task.CALL -> A11yTaskSpec(A11yTaskKind.VOICE_CALL, MessengerApp.WHATSAPP, timeoutMs = timeoutMs)
+                Task.PLAY -> A11yTaskSpec(A11yTaskKind.PLAY_YOUTUBE, timeoutMs = timeoutMs)
+            }
+            expect(taskSpec)
+        }
+
         fun isConnected(): Boolean = instance != null
 
         fun isEnabled(context: Context): Boolean {
-            val setting = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-                ?: return false
+            val setting = Settings.Secure.getString(
+                context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
             val me = ComponentName(context, MosaediAccessibilityService::class.java)
-            // النظام قد يخزّن الاسم مختصرًا («pkg/.Cls») أو كاملًا؛ نقارن المكوّنات لا النصوص
             return setting.split(':').any { entry ->
                 val c = ComponentName.unflattenFromString(entry.trim())
                 c != null && c == me

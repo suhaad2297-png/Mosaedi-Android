@@ -1,20 +1,33 @@
 package com.mosaedi.assistant
 
 import android.Manifest
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.telephony.PhoneNumberUtils
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * يحوّل طلب الذكاء الاصطناعي إلى خطة (prepare) ثم ينفذها بعد تأكيد المستخدم (execute).
+ * يحوّل طلبًا إلى خطة (prepare) ثم ينفذها بعد تأكيد المستخدم (execute).
  * لا يُنفَّذ اتصال ولا رسالة قبل أن يقول المستخدم «نعم».
+ *
+ * WhatsApp/imo/BOTIM إجراءات صريحة لكل تطبيق: فتحًا واتصالًا وإرسالًا.
+ * عند غياب التطبيق أو فشل خطوة لا يُحوَّل الطلب إلى تطبيق آخر أبدًا،
+ * وتكون النتيجة المنطوقة صريحة بما حدث وما لم يحدث.
  */
 class ActionExecutor(private val context: Context) {
 
@@ -40,7 +53,7 @@ class ActionExecutor(private val context: Context) {
         }
         if (action.type !in CONTACT_TYPES) return Prepared.Failed(context.getString(R.string.act_unknown))
         if (action.contact.isBlank()) return Prepared.Failed(context.getString(R.string.act_no_contact))
-        if ((action.type == TYPE_SMS || action.type == TYPE_WA_MESSAGE) && action.text.isBlank()) {
+        if ((action.type == TYPE_SMS || action.type.endsWith("_message")) && action.text.isBlank()) {
             return Prepared.Failed(context.getString(R.string.act_no_text))
         }
 
@@ -68,12 +81,20 @@ class ActionExecutor(private val context: Context) {
             }
         }
 
-        DebugLog.add(context, "contact", "قيل='${action.contact}' ← '${contact.name}' maybe=$maybe type=${action.type}")
-        val confirm = if (maybe) context.getString(R.string.confirm_maybe, action.contact, contact.name) else when (action.type) {
+        DebugLog.add(context, "contact", "نوع=${action.type} maybe=$maybe")
+        val app = messengerAppFor(action.type)
+        val confirm = if (maybe) {
+            context.getString(R.string.confirm_maybe, action.contact, contact.name)
+        } else when (action.type) {
             TYPE_CALL -> context.getString(R.string.confirm_call, contact.name)
             TYPE_SMS -> context.getString(R.string.confirm_sms, contact.name, action.text)
             TYPE_WA_MESSAGE -> context.getString(R.string.confirm_wa_message, contact.name, action.text)
-            else -> context.getString(R.string.confirm_wa_call, contact.name)
+            TYPE_WA_CALL -> context.getString(R.string.confirm_wa_call, contact.name)
+            else -> if (action.type.endsWith("_message")) {
+                "سأرسل رسالة ${app?.displayName} إلى ${contact.name} تقول: ${action.text}. هل أرسلها؟ قل نعم أو لا."
+            } else {
+                "هل أتصل بـ ${contact.name} عبر ${app?.displayName}؟ قل نعم أو لا."
+            }
         }
         return Prepared.Ready(Plan(action, contact, confirm))
     }
@@ -85,8 +106,12 @@ class ActionExecutor(private val context: Context) {
             TYPE_PLAY_MEDIA -> playMedia(plan.action.text)
             TYPE_CALL -> call(plan.contact!!)
             TYPE_SMS -> sms(plan.contact!!, plan.action.text)
-            TYPE_WA_MESSAGE -> whatsappMessage(plan.contact!!, plan.action.text)
-            TYPE_WA_CALL -> whatsappCall(plan.contact!!)
+            TYPE_WA_MESSAGE -> messengerMessage(MessengerApp.WHATSAPP, plan.contact!!, plan.action.text)
+            TYPE_WA_CALL -> messengerCall(MessengerApp.WHATSAPP, plan.contact!!)
+            TYPE_IMO_MESSAGE -> messengerMessage(MessengerApp.IMO, plan.contact!!, plan.action.text)
+            TYPE_IMO_CALL -> messengerCall(MessengerApp.IMO, plan.contact!!)
+            TYPE_BOTIM_MESSAGE -> messengerMessage(MessengerApp.BOTIM, plan.contact!!, plan.action.text)
+            TYPE_BOTIM_CALL -> messengerCall(MessengerApp.BOTIM, plan.contact!!)
             else -> Outcome(context.getString(R.string.act_unknown), false)
         }
     } catch (e: SecurityException) {
@@ -95,13 +120,18 @@ class ActionExecutor(private val context: Context) {
         Outcome(context.getString(R.string.act_failed), false)
     }
 
-    // ───────────── التنفيذ ─────────────
+    // ───────────── هاتف وSMS ─────────────
 
     private fun call(c: ContactResolver.Contact): Outcome {
         start(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(c.number))))
         return Outcome(context.getString(R.string.act_calling, c.name))
     }
 
+    /**
+     * إرسال SMS مع نتيجة فعلية من النظام (sentIntent)، لا ادعاء نجاح فوري.
+     * النتيجة تصل عبر [smsResultListener] وبث داخلي [ACTION_SMS_RESULT]
+     * لينطقها MainActivity؛ success=null يعني لم تصل نتيجة خلال المهلة.
+     */
     private fun sms(c: ContactResolver.Contact, text: String): Outcome {
         return try {
             val manager: SmsManager? = if (Build.VERSION.SDK_INT >= 31) {
@@ -111,24 +141,84 @@ class ActionExecutor(private val context: Context) {
             }
             if (manager == null) throw IllegalStateException("no sms manager")
             val parts = manager.divideMessage(text)
-            manager.sendMultipartTextMessage(c.number, null, parts, null, null)
-            Outcome(context.getString(R.string.act_sms_sent, c.name), leavesApp = false)
+            val sentIntents = registerSmsResult(c, parts.size)
+            manager.sendMultipartTextMessage(c.number, null, parts, sentIntents, null)
+            Outcome("أرسل الرسالة النصية إلى ${c.name} الآن، وسأخبرك إن تم إرسالها.", leavesApp = false)
         } catch (e: SecurityException) {
             throw e
         } catch (e: Exception) {
-            // احتياطي: افتح تطبيق الرسائل والنص جاهز
-            val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(c.number))).putExtra("sms_body", text)
+            val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(c.number)))
+                .putExtra("sms_body", text)
             start(i)
-            Outcome(context.getString(R.string.act_sms_manual, c.name))
+            Outcome(
+                "تعذر الإرسال التلقائي، ففتحت تطبيق الرسائل والنص جاهز لـ ${c.name}. لم تُرسل الرسالة بعد، اضغط إرسال."
+            )
         }
     }
 
-    private fun whatsappPackage(): String? {
+    private fun registerSmsResult(c: ContactResolver.Contact, partCount: Int): ArrayList<PendingIntent> {
+        val appContext = context.applicationContext
+        val action = ACTION_SMS_SENT_PREFIX + SystemClock.elapsedRealtime()
+        val remaining = AtomicInteger(partCount)
+        val anyFailure = AtomicInteger(0)
+        val handler = Handler(Looper.getMainLooper())
+        lateinit var receiver: BroadcastReceiver
+        val finished = AtomicBoolean(false)
+        fun finish(success: Boolean?) {
+            if (!finished.compareAndSet(false, true)) return
+            try { appContext.unregisterReceiver(receiver) } catch (e: Exception) { /* تجاهل */ }
+            smsResultListener?.invoke(success, c.name)
+            appContext.sendBroadcast(
+                Intent(ACTION_SMS_RESULT)
+                    .setPackage(appContext.packageName)
+                    .putExtra(EXTRA_SMS_CONTACT, c.name)
+                    .putExtra(EXTRA_SMS_HAS_RESULT, success != null)
+                    .putExtra(EXTRA_SMS_SUCCESS, success == true)
+            )
+        }
+        receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                if (resultCode != Activity.RESULT_OK) anyFailure.incrementAndGet()
+                if (remaining.decrementAndGet() <= 0) {
+                    handler.removeCallbacksAndMessages(null)
+                    finish(anyFailure.get() == 0)
+                }
+            }
+        }
+        val filter = IntentFilter(action)
+        if (Build.VERSION.SDK_INT >= 33) {
+            appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            appContext.registerReceiver(receiver, filter)
+        }
+        handler.postDelayed({ finish(null) }, 60_000L)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+        return ArrayList((0 until partCount).map { i ->
+            PendingIntent.getBroadcast(
+                appContext,
+                (SystemClock.elapsedRealtime() % Int.MAX_VALUE).toInt() + i,
+                Intent(action).setPackage(appContext.packageName),
+                flags
+            )
+        })
+    }
+
+    // ───────────── WhatsApp / imo / BOTIM ─────────────
+
+    private fun installedPackage(app: MessengerApp): String? {
         val pm = context.packageManager
-        return listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull {
-            try { pm.getPackageInfo(it, 0); true } catch (e: PackageManager.NameNotFoundException) { false }
+        return app.packages.firstOrNull {
+            try { pm.getPackageInfo(it, 0); true }
+            catch (e: PackageManager.NameNotFoundException) { false }
         }
     }
+
+    private fun missingOutcome(app: MessengerApp): Outcome = Outcome(
+        "${app.displayName} غير مثبّت على هذا الجهاز، ولن أستخدم تطبيقًا آخر بدلًا منه.",
+        leavesApp = false
+    )
 
     private fun whatsappChatIntent(pkg: String, c: ContactResolver.Contact, text: String?): Intent? {
         val e164 = toE164(c.number) ?: return null
@@ -137,70 +227,138 @@ class ActionExecutor(private val context: Context) {
         return Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(pkg)
     }
 
-    private fun whatsappMessage(c: ContactResolver.Contact, text: String): Outcome {
-        val pkg = whatsappPackage() ?: return Outcome(context.getString(R.string.act_wa_missing), false)
-        val intent = whatsappChatIntent(pkg, c, text)
-            ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
+    private fun messengerMessage(app: MessengerApp, c: ContactResolver.Contact, text: String): Outcome {
+        val pkg = installedPackage(app) ?: return missingOutcome(app)
         val auto = MosaediAccessibilityService.isEnabled(context)
-        if (auto) MosaediAccessibilityService.expect(MosaediAccessibilityService.Task.SEND)
-        start(intent)
-        return Outcome(
-            if (auto) context.getString(R.string.act_wa_sending, c.name)
-            else context.getString(R.string.act_wa_manual, c.name)
-        )
-    }
-
-    private fun whatsappCall(c: ContactResolver.Contact): Outcome {
-        val pkg = whatsappPackage() ?: return Outcome(context.getString(R.string.act_wa_missing), false)
-        // الطريقة الموثوقة: صف بيانات واتساب في جهة الاتصال (يبدأ المكالمة مباشرة)
-        val data = ContactResolver.findWhatsAppCallData(context, c.id)
-        if (data != null) {
-            start(Intent(Intent.ACTION_VIEW).setDataAndType(data, ContactResolver.WHATSAPP_CALL_MIME).setPackage(pkg))
-            return Outcome(context.getString(R.string.act_wa_calling, c.name))
+        val launch: Intent = if (app == MessengerApp.WHATSAPP) {
+            whatsappChatIntent(pkg, c, text)
+                ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
+        } else {
+            // لا رابط عميق موثوق لمحادثة imo/BOTIM برقم؛ نفتح التطبيق نفسه
+            // وتتولى خدمة الوصول البحث عن المحادثة والتحقق منها قبل الإرسال
+            context.packageManager.getLaunchIntentForPackage(pkg)
+                ?: return Outcome("تعذر فتح ${app.displayName}. لم تُرسل الرسالة.", false)
         }
-        // احتياطي: افتح المحادثة وحاول الضغط على زر الاتصال (يتطلب خدمة الوصول)
-        val intent = whatsappChatIntent(pkg, c, null)
-            ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
-        val auto = MosaediAccessibilityService.isEnabled(context)
-        if (auto) MosaediAccessibilityService.expect(MosaediAccessibilityService.Task.CALL)
-        start(intent)
+        if (auto) {
+            MosaediAccessibilityService.expect(
+                A11yTaskSpec(
+                    kind = A11yTaskKind.SEND_MESSAGE,
+                    app = app,
+                    expectedNames = listOf(c.name),
+                    expectedNumber = c.number,
+                    expectedText = text,
+                    timeoutMs = 15_000L
+                )
+            )
+        }
+        start(launch)
         return Outcome(
-            if (auto) context.getString(R.string.act_wa_calling, c.name)
-            else context.getString(R.string.act_wa_call_manual, c.name)
+            if (auto) {
+                "فتحت ${app.displayName} وسأتحقق من محادثة ${c.name} ونص الرسالة قبل الإرسال."
+            } else {
+                "فتحت ${app.displayName} فقط. بدون خدمة الوصول لا أستطيع إرسال الرسالة تلقائيًا، ولم تُرسل بعد."
+            }
         )
     }
 
-    /** يشغّل أغنية/مقطعًا: تطبيق الموسيقى الافتراضي أولًا، ثم نتائج يوتيوب (تطبيق أو متصفح). */
+    private fun messengerCall(app: MessengerApp, c: ContactResolver.Contact): Outcome {
+        val pkg = installedPackage(app) ?: return missingOutcome(app)
+        val auto = MosaediAccessibilityService.isEnabled(context)
+        if (app == MessengerApp.WHATSAPP && !auto) {
+            // بلا خدمة وصول: صف بيانات واتساب قد يبدأ المكالمة في بعض الأجهزة
+            // وقد يفتح المحادثة فقط في أخرى، فلا ندّعي أن الاتصال بدأ
+            val data = ContactResolver.findWhatsAppCallData(context, c.id)
+            if (data != null) {
+                start(
+                    Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(data, ContactResolver.WHATSAPP_CALL_MIME)
+                        .setPackage(pkg)
+                )
+                return Outcome(
+                    "فتحت واتساب لاتصال ${c.name}، لكن بدون خدمة الوصول لا أستطيع التأكد أن المكالمة بدأت. " +
+                        "إن ظهرت المحادثة فقط اضغط زر الاتصال الصوتي."
+                )
+            }
+            val intent = whatsappChatIntent(pkg, c, null)
+                ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
+            start(intent)
+            return Outcome(context.getString(R.string.act_wa_call_manual, c.name))
+        }
+        val launch: Intent = if (app == MessengerApp.WHATSAPP) {
+            // المسار الأساسي: محادثة الشخص برقمه، ثم زر المكالمة الصوتية داخلها
+            // عبر خدمة الوصول بعد التحقق من عنوان المحادثة (لا فتح التطبيق فقط)
+            whatsappChatIntent(pkg, c, null)
+                ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
+        } else {
+            context.packageManager.getLaunchIntentForPackage(pkg)
+                ?: return Outcome("تعذر فتح ${app.displayName}. لم أتصل بأحد.", false)
+        }
+        if (auto) {
+            MosaediAccessibilityService.expect(
+                A11yTaskSpec(
+                    kind = A11yTaskKind.VOICE_CALL,
+                    app = app,
+                    expectedNames = listOf(c.name),
+                    expectedNumber = c.number,
+                    timeoutMs = 15_000L
+                )
+            )
+        }
+        start(launch)
+        return Outcome(
+            if (auto) {
+                "فتحت ${app.displayName} وسأتحقق من محادثة ${c.name} ثم أضغط زر المكالمة الصوتية."
+            } else {
+                "فتحت ${app.displayName} فقط. بدون خدمة الوصول لا أستطيع الاتصال بـ ${c.name} تلقائيًا."
+            }
+        )
+    }
+
+    // ───────────── YouTube وفتح التطبيقات ─────────────
+
+    /**
+     * بحث YouTube ثم اختيار نتيجة مطابقة للعنوان عبر خدمة الوصول.
+     * لا تشغيل عبر تطبيق موسيقى آخر ولا نقر أول نتيجة.
+     */
     private fun playMedia(query: String): Outcome {
         val q = query.trim()
-        armAutoPlay()
-        // 1) تشغيل مباشر عبر تطبيق موسيقى يدعم البحث الصوتي
-        try {
-            val play = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
-                .putExtra(android.app.SearchManager.QUERY, q)
-                .putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
-            start(play)
-            return Outcome(context.getString(R.string.act_playing, q))
-        } catch (e: android.content.ActivityNotFoundException) {
-            // ننتقل إلى يوتيوب
-        }
-        // 2) نتائج بحث يوتيوب في تطبيق يوتيوب إن وُجد، وإلا في المتصفح
         val url = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
-        try {
-            start(Intent(Intent.ACTION_VIEW, url).setPackage("com.google.android.youtube"))
-        } catch (e: android.content.ActivityNotFoundException) {
+        val youtubeInstalled = try {
+            context.packageManager.getPackageInfo(YOUTUBE_PACKAGE, 0); true
+        } catch (e: PackageManager.NameNotFoundException) { false }
+        if (!youtubeInstalled) {
             start(Intent(Intent.ACTION_VIEW, url))
+            return Outcome("يوتيوب غير مثبّت، ففتحت نتائج البحث في المتصفح. لن يبدأ التشغيل تلقائيًا.")
         }
-        return Outcome(context.getString(R.string.act_youtube_results, q))
-    }
-
-    /** بعد فتح يوتيوب تضغط خدمة الوصول على أول نتيجة ليبدأ التشغيل فعلًا. */
-    private fun armAutoPlay() {
-        if (MosaediAccessibilityService.isEnabled(context)) MosaediAccessibilityService.expect(MosaediAccessibilityService.Task.PLAY, 30_000L)
+        val auto = MosaediAccessibilityService.isEnabled(context)
+        if (auto) {
+            MosaediAccessibilityService.expect(
+                A11yTaskSpec(
+                    kind = A11yTaskKind.PLAY_YOUTUBE,
+                    query = q,
+                    timeoutMs = 15_000L
+                )
+            )
+        }
+        start(Intent(Intent.ACTION_VIEW, url).setPackage(YOUTUBE_PACKAGE))
+        return Outcome(
+            if (auto) "أبحث في يوتيوب عن $q وسأختار نتيجة مطابقة للعنوان، لا أول نتيجة."
+            else "فتحت نتائج $q في يوتيوب. بدون خدمة الوصول لن أختار مقطعًا تلقائيًا."
+        )
     }
 
     private fun openApp(name: String): Outcome {
-        val intent = findAppIntent(name) ?: return Outcome(context.getString(R.string.act_app_not_found, name), false)
+        val n = LocalCommands.normalize(name)
+        val alias = ALIASES.entries.firstOrNull { (key, _) -> n.contains(LocalCommands.normalize(key)) }
+        if (alias != null) {
+            // تطبيق معروف بالاسم: إن غاب نفشل صراحة ولا نفتح تطبيقًا مشابهًا
+            val launch = context.packageManager.getLaunchIntentForPackage(alias.value)
+                ?: return Outcome("تطبيق $name غير مثبّت على هذا الجهاز، ولن أفتح تطبيقًا آخر بدلًا منه.", false)
+            start(launch)
+            return Outcome("فتحت $name.")
+        }
+        val intent = findAppIntent(name)
+            ?: return Outcome(context.getString(R.string.act_app_not_found, name), false)
         start(intent)
         return Outcome(context.getString(R.string.act_app_opened, name))
     }
@@ -209,9 +367,6 @@ class ActionExecutor(private val context: Context) {
         val n = LocalCommands.normalize(name)
         if (n.isEmpty()) return null
         val pm = context.packageManager
-        val aliasPkg = ALIASES.entries.firstOrNull { (key, _) -> n.contains(LocalCommands.normalize(key)) }?.value
-        if (aliasPkg != null) pm.getLaunchIntentForPackage(aliasPkg)?.let { return it }
-
         val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(main, 0)
         val match = apps.firstOrNull { ri ->
@@ -250,16 +405,51 @@ class ActionExecutor(private val context: Context) {
         const val TYPE_SMS = "sms"
         const val TYPE_WA_MESSAGE = "whatsapp_message"
         const val TYPE_WA_CALL = "whatsapp_call"
+        const val TYPE_IMO_MESSAGE = "imo_message"
+        const val TYPE_IMO_CALL = "imo_call"
+        const val TYPE_BOTIM_MESSAGE = "botim_message"
+        const val TYPE_BOTIM_CALL = "botim_call"
         const val TYPE_OPEN_APP = "open_app"
         const val TYPE_PLAY_MEDIA = "play_media"
-        private val CONTACT_TYPES = setOf(TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL)
+        const val YOUTUBE_PACKAGE = "com.google.android.youtube"
 
+        const val ACTION_SMS_RESULT = "com.mosaedi.assistant.action.SMS_RESULT"
+        const val EXTRA_SMS_CONTACT = "sms_contact"
+        const val EXTRA_SMS_HAS_RESULT = "sms_has_result"
+        const val EXTRA_SMS_SUCCESS = "sms_success"
+        private const val ACTION_SMS_SENT_PREFIX = "com.mosaedi.assistant.action.SMS_SENT_"
+
+        /**
+         * نتيجة SMS الفعلية: true أُرسلت، false فشلت، null لا نتيجة خلال 60 ثانية.
+         * على MainActivity تعيينه (أو الاستماع لبث [ACTION_SMS_RESULT]) لنطق النتيجة.
+         */
+        @Volatile var smsResultListener: ((success: Boolean?, contactName: String) -> Unit)? = null
+
+        private val CONTACT_TYPES = setOf(
+            TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL,
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL
+        )
+
+        fun messengerAppFor(type: String): MessengerApp? = when (type) {
+            TYPE_WA_MESSAGE, TYPE_WA_CALL -> MessengerApp.WHATSAPP
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL -> MessengerApp.IMO
+            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL -> MessengerApp.BOTIM
+            else -> null
+        }
+
+        // أسماء معروفة بحزمها؛ BOTIM im.thebot.messenger غير مؤكدة من جهاز حقيقي بعد
         private val ALIASES = linkedMapOf(
             "واتساب" to "com.whatsapp",
+            "الواتساب" to "com.whatsapp",
             "واتس" to "com.whatsapp",
             "whatsapp" to "com.whatsapp",
             "ايمو" to "com.imo.android.imoim",
+            "الإيمو" to "com.imo.android.imoim",
+            "الايمو" to "com.imo.android.imoim",
             "imo" to "com.imo.android.imoim",
+            "بوتيم" to "im.thebot.messenger",
+            "البوتيم" to "im.thebot.messenger",
+            "botim" to "im.thebot.messenger",
             "تيليجرام" to "org.telegram.messenger",
             "تلقرام" to "org.telegram.messenger",
             "telegram" to "org.telegram.messenger",

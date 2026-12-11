@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.Base64
 import java.util.Locale
 
 class AiException(val kind: Kind, message: String) : Exception(message) {
@@ -26,19 +27,38 @@ data class ChatResult(val reply: String, val action: ActionRequest?)
 /**
  * عميل الخادم الخلفي. التطبيق لا يتصل بمزوّد الذكاء الاصطناعي مباشرة ولا يحمل أي مفتاح؛
  * يرسل الرسائل إلى خادمك (POST /v1/chat) والخادم هو من يملك المفتاح.
+ *
+ * خصوصية: تلميح التعرف على الكلام (وفيه أسماء جهات اتصال) لا يوضع في URL query
+ * أبدًا (الروابط تُسجَّل في الوسطاء والخادم)؛ يُرسل في ترويسة X-Mosaedi-Hint
+ * مشفرًا Base64(UTF-8) مع جسم WAV الخام كما هو.
+ * نقطة ربط للخادم: قراءة الترويسة X-Mosaedi-Hint وفك Base64 بدل ?hint=.
+ *
+ * مهلات: بدء Render البارد قد يتجاوز 50 ثانية؛ مهلة الصحة/القراءة أطول من ذلك
+ * ومهلة قراءة المحادثة/التحويل تتسع للبدء البارد + مهلة المزوّد في الخادم (45ث).
  */
 object AiClient {
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val CHAT_READ_TIMEOUT_MS = 60_000
-    private const val HEALTH_READ_TIMEOUT_MS = 10_000
+    private const val CONNECT_TIMEOUT_MS = 20_000
+    private const val CHAT_READ_TIMEOUT_MS = 120_000
+    private const val HEALTH_READ_TIMEOUT_MS = 90_000
+    const val HINT_HEADER = "X-Mosaedi-Hint"
 
-    /** يعيد العنوان منظفًا (بدون / في النهاية) أو null إذا لم يكن http(s) صالحًا. */
+    private val localHosts = setOf("localhost", "127.0.0.1", "10.0.2.2", "[::1]", "::1")
+
+    /**
+     * يعيد العنوان منظفًا (بدون / في النهاية) أو null.
+     * HTTPS لأي خادم حقيقي؛ HTTP مسموح للمضيف المحلي/المحاكي فقط (تطوير).
+     */
     fun normalizeBaseUrl(raw: String): String? {
         val t = raw.trim().trimEnd('/')
         if (t.isEmpty()) return null
-        val lower = t.lowercase(Locale.ROOT)
-        val ok = (lower.startsWith("http://") && lower.length > 7) || (lower.startsWith("https://") && lower.length > 8)
-        return if (ok) t else null
+        val url = try { URL(t) } catch (e: MalformedURLException) { return null }
+        val host = url.host.lowercase(Locale.ROOT)
+        if (host.isEmpty()) return null
+        return when (url.protocol.lowercase(Locale.ROOT)) {
+            "https" -> t
+            "http" -> if (host in localHosts) t else null
+            else -> null
+        }
     }
 
     fun buildChatBody(history: List<Pair<String, String>>, assistantName: String = ""): String {
@@ -49,6 +69,13 @@ object AiClient {
         val body = JSONObject().put("messages", arr).put("lang", "ar")
         if (assistantName.isNotBlank()) body.put("assistantName", assistantName.trim())
         return body.toString()
+    }
+
+    /** قيمة ترويسة التلميح: Base64 لنص UTF-8، أو null إن لا تلميح. */
+    fun hintHeaderValue(hint: String): String? {
+        val clean = hint.trim().take(300)
+        if (clean.isEmpty()) return null
+        return Base64.getEncoder().encodeToString(clean.toByteArray(Charsets.UTF_8))
     }
 
     fun parseReply(body: String): String {
@@ -88,19 +115,19 @@ object AiClient {
         return parseResult(text)
     }
 
-    /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. */
+    /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. التلميح في ترويسة، لا في الرابط. */
     fun transcribe(baseUrl: String, token: String, wav: ByteArray, hint: String = ""): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         var conn: HttpURLConnection? = null
         try {
-            val query = if (hint.isBlank()) "" else "?hint=" + java.net.URLEncoder.encode(hint.take(300), "UTF-8")
-            conn = (URL("$base/v1/transcribe$query").openConnection() as HttpURLConnection).apply {
+            conn = (URL("$base/v1/transcribe").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = CHAT_READ_TIMEOUT_MS
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "audio/wav")
+                hintHeaderValue(hint)?.let { setRequestProperty(HINT_HEADER, it) }
                 if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 setFixedLengthStreamingMode(wav.size)
                 outputStream.use { it.write(wav) }

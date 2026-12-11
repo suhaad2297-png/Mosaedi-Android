@@ -9,19 +9,19 @@ class CommandParserTest {
     @Test fun simpleCall() {
         val a = CommandParser.parseCall("اتصل بأحمد")
         assertEquals("call", a?.type)
-        assertEquals("باحمد", a?.contact)
+        assertEquals("أحمد", a?.contact)
     }
 
     @Test fun callWithOn() {
         val a = CommandParser.parseCall("اتصل على أمي")
         assertEquals("call", a?.type)
-        assertEquals("امي", a?.contact)
+        assertEquals("أمي", a?.contact)
     }
 
     @Test fun whatsappCall() {
         val a = CommandParser.parseCall("اتصل بخالد عبر واتساب")
         assertEquals("whatsapp_call", a?.type)
-        assertEquals("بخالد", a?.contact)
+        assertEquals("خالد", a?.contact)
     }
 
     @Test fun notACall() {
@@ -111,5 +111,121 @@ class ContactMatchTest {
 
     @Test fun unrelatedIsZero() {
         assertEquals(0, ContactResolver.matchScore("سلمان", "فهد"))
+    }
+}
+
+
+class SudaneseIntentTest {
+    @Test fun sudaneseCallPhrases() {
+        assertEquals(
+            LocalIntent.Call("فلان", null),
+            CommandParser.parseIntent("دق لي على فلان")
+        )
+        assertEquals(LocalIntent.Call(null, null), CommandParser.parseIntent("دق ليهو"))
+        assertEquals(LocalIntent.Call("أحمد", null), CommandParser.parseIntent("اضرب لي لأحمد"))
+        assertEquals(LocalIntent.Call("خالد", null), CommandParser.parseIntent("كلّم خالد"))
+        assertEquals(LocalIntent.Call("أمي", TargetApp.BOTIM), CommandParser.parseIntent("دق لي على أمي بوتيم"))
+        assertEquals(LocalIntent.Call("أحمد", TargetApp.WHATSAPP), CommandParser.parseIntent("دق لأحمد واتس"))
+        assertEquals(LocalIntent.Call("سارة", TargetApp.IMO), CommandParser.parseIntent("كلم سارة ايمو"))
+    }
+
+    @Test fun saudiAndEgyptianCallPhrases() {
+        assertEquals(LocalIntent.Call("فهد", null), CommandParser.parseIntent("اتصل على فهد"))
+        assertEquals(LocalIntent.Call("محمود", null), CommandParser.parseIntent("رن على محمود"))
+        assertEquals(LocalIntent.Call("منى", TargetApp.WHATSAPP), CommandParser.parseIntent("كلم منى واتساب"))
+    }
+
+    @Test fun timePhrases() {
+        assertEquals(LocalIntent.AskTime, CommandParser.parseIntent("هسي الساعة كم؟"))
+        assertEquals(LocalIntent.AskTime, CommandParser.parseIntent("الساعة كم هسي"))
+        assertEquals(LocalIntent.AskTime, CommandParser.parseIntent("دلوقتي الساعة كام"))
+        assertEquals(LocalIntent.AskTime, CommandParser.parseIntent("كم الساعة الحين"))
+    }
+
+    @Test fun openAppPhrasesKeepTargetApp() {
+        assertEquals(LocalIntent.OpenApp(TargetApp.BOTIM), CommandParser.parseIntent("افتح لي البوتيم"))
+        assertEquals(LocalIntent.OpenApp(TargetApp.WHATSAPP), CommandParser.parseIntent("افتح الواتس"))
+        assertEquals(LocalIntent.OpenApp(TargetApp.IMO), CommandParser.parseIntent("افتح لي الايمو"))
+        assertEquals(LocalIntent.OpenApp(TargetApp.YOUTUBE), CommandParser.parseIntent("افتح يوتيوب"))
+        assertEquals("botim", CommandParser.parseOpenApp("افتح لي البوتيم")?.app)
+    }
+
+    @Test fun messagePhrases() {
+        assertEquals(
+            LocalIntent.SendMessage("فلان", TargetApp.WHATSAPP, null),
+            CommandParser.parseIntent("رسل رسالة لفلان واتس")
+        )
+        assertEquals(
+            LocalIntent.SendMessage("أحمد", TargetApp.BOTIM, "أنا وصلت"),
+            CommandParser.parseIntent("ودي رسالة لأحمد بوتيم قول ليهو أنا وصلت")
+        )
+        assertEquals(
+            LocalIntent.SendMessage("سارة", TargetApp.IMO, "كيفك"),
+            CommandParser.parseIntent("رسل لسارة ايمو كيفك")
+        )
+        assertEquals(
+            LocalIntent.SendMessage("محمود", null, "أنا جاي"),
+            CommandParser.parseIntent("ابعت لمحمود أنا جاي")
+        )
+        assertEquals(LocalIntent.SendMessage(null, null, null), CommandParser.parseIntent("رسل ليهو"))
+        // التطبيق المذكور لا يتحول لغيره في التحويل القديم
+        assertEquals("botim_message", CommandParser.parseMessage("رسل رسالة لأحمد بوتيم")?.type)
+        assertEquals("imo_call", CommandParser.parseCall("دق لي على أحمد ايمو")?.type)
+    }
+
+    @Test fun playPhrases() {
+        val surah = CommandParser.parseIntent("شغّل لي سورة الكهف") as LocalIntent.PlayMedia
+        assertEquals(MediaKind.SURAH, surah.kind)
+        assertEquals("سورة الكهف", surah.query)
+        val song = CommandParser.parseIntent("شغل أغنية لأم كلثوم") as LocalIntent.PlayMedia
+        assertEquals(MediaKind.SONG, song.kind)
+        assertTrue(song.query.contains("كلثوم"))
+    }
+
+    @Test fun notificationPhrases() {
+        assertEquals(LocalIntent.ReadNotifications(null), CommandParser.parseIntent("منو رسل لي؟"))
+        assertEquals(LocalIntent.ReadNotifications(null), CommandParser.parseIntent("شنو الجديد؟"))
+        assertEquals(
+            LocalIntent.ReadNotifications(TargetApp.WHATSAPP),
+            CommandParser.parseIntent("منو رسل لي في الواتس")
+        )
+        assertEquals(LocalIntent.ReadNotifications(null), CommandParser.parseIntent("مين بعت لي"))
+        assertEquals(LocalIntent.ReadNotifications(null), CommandParser.parseIntent("وش الجديد"))
+    }
+
+    @Test fun negatedAndUnrelatedAreNotIntents() {
+        assertNull(CommandParser.parseIntent("ما داير اتصل بأحمد"))
+        assertNull(CommandParser.parseIntent("لا ترسل رسالة لأحمد"))
+        assertNull(CommandParser.parseIntent("ما هي عاصمة السودان"))
+        // نص رسالة فيه «شنو الجديد» لا يُخطف كإشعارات
+        val msg = CommandParser.parseIntent("رسل لأحمد واتس قول ليهو شنو الجديد")
+        assertTrue(msg is LocalIntent.SendMessage)
+        assertEquals("شنو الجديد", (msg as LocalIntent.SendMessage).text)
+    }
+}
+
+class CrossScriptNameTest {
+    @Test fun latinContactArabicSpoken() {
+        assertTrue(ContactResolver.matchScore("Mohamed", "محمد") >= 90)
+        assertTrue(ContactResolver.matchScore("Mohammed Ali", "محمد علي") >= 90)
+        assertTrue(ContactResolver.matchScore("Ahmed", "أحمد") >= 90)
+        assertTrue(ContactResolver.matchScore("Sarah", "سارة") >= 90)
+        assertTrue(ContactResolver.matchScore("John", "جون") >= 90)
+    }
+
+    @Test fun arabicContactLatinSpoken() {
+        assertTrue(ContactResolver.matchScore("محمد", "Mohamed") >= 90)
+        assertTrue(ContactResolver.matchScore("أحمد", "Ahmed") >= 90)
+        assertTrue(ContactResolver.matchScore("سارة", "Sarah") >= 90)
+        assertTrue(ContactResolver.matchScore("جون", "John") >= 90)
+        assertTrue(ContactResolver.matchScore("مايكل", "Michael") >= 90)
+        assertTrue(ContactResolver.matchScore("Michael", "مايكل") >= 90)
+    }
+
+    @Test fun kunyaAndTitles() {
+        assertTrue(ContactResolver.matchScore("أبو أحمد", "ابو احمد") >= 90)
+        assertTrue(ContactResolver.matchScore("الحاج محمد", "حاج محمد") >= 70)
+        assertTrue(ContactResolver.matchScore("عبد الله", "عبدالله") >= 90)
+        assertTrue(ContactResolver.matchScore("Abdullah", "عبد الله") >= 70)
     }
 }

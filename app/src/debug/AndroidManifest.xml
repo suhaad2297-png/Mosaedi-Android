@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- نسخة Debug فقط: تسمح بـ http للاختبار المحلي (مثل http://10.0.2.2:8787). نسخة Release تمنع http. -->
+    <!-- نسخة Debug فقط: HTTP للمضيف المحلي/المحاكي فقط (انظر network_security_config_debug).
+         نسخة Release تمنع HTTP كليًا (usesCleartextTraffic=false). -->
     <application android:networkSecurityConfig="@xml/network_security_config_debug" />
 </manifest>

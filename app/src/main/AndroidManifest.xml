@@ -1,18 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- الميكروفون: يُطلب عند أول تشغيل وفي معالج الإعداد، لا عند أول أمر صوتي فقط -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- خدمة أمامية: specialUse لمراقبة فتح القفل، وmicrophone فقط أثناء التسجيل فعليًا
+         (تُرقّى الخدمة لنوع الميكروفون من واجهة ظاهرة، ولا تبدأ به من الإقلاع أبدًا:
+         Android 15 يمنع بدء FGS من نوع microphone من BOOT_COMPLETED) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- إشعار الخدمة الدائم وتنبيه بدء الاستماع (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- الظهور فوق التطبيقات: استثناء من حظر فتح النشاط من الخلفية (BAL) عند فتح القفل -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- تنبيه ملء الشاشة عند فتح القفل؛ على Android 14+ يحتاج منحًا يدويًا لغير تطبيقات الاتصال/المنبه -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- اهتزاز قصير يبين بدء/انتهاء الاستماع لمستخدم كفيف -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
@@ -24,6 +35,9 @@
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
         <package android:name="com.imo.android.imoim" />
+        <package android:name="com.imo.android.imoimbeta" />
+        <!-- BOTIM -->
+        <package android:name="im.thebot.messenger" />
         <package android:name="org.telegram.messenger" />
         <package android:name="com.snapchat.android" />
         <package android:name="com.google.android.youtube" />
@@ -48,7 +62,10 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="false"
         android:theme="@style/Theme.Mosaedi">
+        <!-- النشاط الرئيسي مصدّر لأنه نقطة الدخول (Launcher). بدء الاستماع التلقائي
+             لا يعتمد على التصدير: يشترط رمز جلسة داخليًا أحادي الاستعمال (انظر Prefs). -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -68,26 +85,45 @@
             android:exported="false"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- خدمة مراقبة فتح القفل. داخلية تمامًا (exported=false)؛ تُدار بـ PendingIntent
+             داخلية فقط (إيقاف/استمع الآن). النوعان معلنان هنا، لكن startForeground
+             يُستدعى بـ specialUse وحده عند الإقلاع/الخلفية، ويُضاف microphone فقط
+             أثناء تسجيل بدأ من واجهة ظاهرة. -->
         <service
             android:name=".ScreenOnService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="يستمع لفتح قفل الشاشة ليبدأ المساعد الصوتي لمستخدم كفيف" />
         </service>
 
+        <!-- مستقبل إقلاع/تحديث/فتح قفل. كل هذه البثوث محمية (protected broadcasts)
+             لا يستطيع إرسالها إلا النظام، ومع ذلك يتحقق الكود من القائمة البيضاء.
+             USER_PRESENT هنا احتياط لأجهزة توصّله للمانيفست؛ الطريق الأساسي هو
+             المستقبِل الديناميكي داخل ScreenOnService (Android لا يضمن توصيل
+             USER_PRESENT لمستقبلات المانيفست). -->
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.USER_PRESENT" />
+                <!-- إقلاع سريع على بعض الأجهزة القديمة -->
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
+        <!-- خدمة إمكانية الوصول: exported=true مع إذن BIND_ACCESSIBILITY_SERVICE
+             هو الشكل الرسمي الموثق؛ exported=false قد يمنع النظام من الربط على
+             بعض إصدارات Android فتظهر الخدمة مفعّلة ولا تتصل أبدًا. الإذن نفسه
+             لا يملكه إلا النظام، فلا يستطيع تطبيق آخر الربط بها. -->
         <service
             android:name=".MosaediAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/a11y_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -96,6 +132,25 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- خدمة قراءة الإشعارات (ينفّذها زميل الفريق بهذا الاسم بالضبط).
+             نقطة الربط: تستدعي ScreenOnService.announceNotification(context, text)
+             لإعلان إشعار صوتيًا/بإشعار، وتتحقق الواجهة من تفعيلها عبر
+             ScreenOnService.notificationListenerEnabled(context).
+             default_filter_types: alerting = الإشعارات المنبّهة فقط (لا الصامتة)،
+             حتى لا يُزعج المستخدم بكل إشعار خلفي. -->
+        <service
+            android:name="com.mosaedi.assistant.MosaediNotificationListenerService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.notification.default_filter_types"
+                android:value="alerting" />
         </service>
     </application>
 </manifest>
