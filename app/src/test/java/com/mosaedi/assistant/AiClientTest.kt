@@ -99,6 +99,16 @@ class AiClientTest {
         assertEquals("أمي", r.action?.contact)
     }
 
+    @Test fun parseHealthPublicAndDetailed() {
+        val publicHealth = AiClient.parseHealth("""{"ok":true}""")
+        assertTrue(publicHealth.ok)
+        assertNull(publicHealth.aiConfigured)
+        assertNull(publicHealth.model)
+        val detailed = AiClient.parseHealth("""{"ok":true,"aiConfigured":true,"model":"m"}""")
+        assertEquals(true, detailed.aiConfigured)
+        assertEquals("m", detailed.model)
+    }
+
     @Test fun parseResultWithoutAction() {
         val r = AiClient.parseResult("""{"reply":"مرحبا"}""")
         assertEquals("مرحبا", r.reply)
