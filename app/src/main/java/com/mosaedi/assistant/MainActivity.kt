@@ -622,7 +622,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
             if (!Net.isOnline(this)) throw AiException(AiException.Kind.NO_INTERNET, "offline")
             val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
-            val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history, prefs.assistantName)
+            val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history, prefs.assistantName, prefs.deviceId)
             val action = result.action
             DebugLog.add(this, "ai", "action=${action?.type} replyLen=${result.reply.length}")
             if (action != null) {
@@ -984,7 +984,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         executor.execute {
             try {
                 val hint = buildSttHint()
-                val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint)
+                val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint, prefs.deviceId)
                 postUi {
                     if (seq != requestSeq) return@postUi
                     DebugLog.add(this, "stt", "طول النص=${text.length} (wav=${wav.size / 1024}KB)")
