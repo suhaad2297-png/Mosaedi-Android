@@ -136,9 +136,12 @@ class MosaediAccessibilityService : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         if (now > deadline) {
             // لم ننجح: سجّل ما على الشاشة لنعرف أسماء العناصر الحقيقية في هذا الجهاز
-            DebugLog.add(this, "a11y", "انتهت المهلة task=$t شاشة=[" + readScreen(25) + "]")
+            if (!(t == Task.PLAY && playStage == 1)) {
+                DebugLog.add(this, "a11y", "انتهت المهلة task=$t شاشة=[" + readScreen(25) + "]")
+            }
             task = null
             callStage = 0
+            playStage = 0
             return
         }
         if (now - lastAttempt < 250) return
@@ -156,9 +159,22 @@ class MosaediAccessibilityService : AccessibilityService() {
                 main.postDelayed({ returnToApp(RESULT_SENT) }, 900)
             }
             Task.CALL -> attemptCall(root, now)
-            Task.PLAY -> if (clickFirstVideo(root)) {
-                DebugLog.add(this, "a11y", "ضغطت أول نتيجة في يوتيوب")
-                task = null
+            Task.PLAY -> {
+                if (playStage == 0) {
+                    if (clickFirstVideo(root)) {
+                        DebugLog.add(this, "a11y", "ضغطت أول نتيجة (غير إعلان) في يوتيوب")
+                        playStage = 1
+                        deadline = SystemClock.elapsedRealtime() + 25_000L
+                    }
+                } else {
+                    // قد يبدأ إعلان قبل المقطع: اضغط «تخطي» عند ظهوره
+                    val skip = findLabelWithin(root, listOf("تخطي", "skip"), emptyList())
+                    if (skip != null && click(skip)) {
+                        DebugLog.add(this, "a11y", "تخطيت إعلانًا")
+                        task = null
+                        playStage = 0
+                    }
+                }
             }
         }
     }
@@ -190,16 +206,39 @@ class MosaediAccessibilityService : AccessibilityService() {
         return r.top
     }
 
-    /** يضغط أول نتيجة فيديو في يوتيوب ليبدأ التشغيل. */
+    /** يضغط أول نتيجة فيديو **ليست إعلانًا** في يوتيوب ليبدأ التشغيل. */
     private fun clickFirstVideo(root: AccessibilityNodeInfo): Boolean {
-        val tagged = findLabelWithin(root, PLAY_HINTS, emptyList())
-        if (tagged != null && click(tagged)) return true
+        val ads = ArrayList<Rect>()
+        collectAdRects(root, ads, 0)
         val cards = ArrayList<AccessibilityNodeInfo>()
         collectClickable(root, cards, 0)
-        val best = cards
-            .filter { (it.contentDescription?.length ?: 0) >= 25 && top(it) > 250 }
-            .minByOrNull { top(it) }
-        return best != null && click(best)
+        val candidates = ArrayList<Pair<AccessibilityNodeInfo, Int>>()
+        for (n in cards) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            // صفوف النتائج كبيرة وتقع تحت شريط البحث؛ نتجاهل الأزرار الصغيرة وشريط التنقل
+            if (r.top < 250 || r.height() < 180) continue
+            // أي صف يحوي كلمة «إعلان» هو إعلان
+            if (ads.any { it.centerY() in r.top..r.bottom }) continue
+            candidates.add(Pair(n, r.top))
+        }
+        candidates.sortBy { it.second }
+        for (c in candidates) if (click(c.first)) return true
+        return false
+    }
+
+    /** مواضع أي عنصر مكتوب عليه «إعلان / Ad / Sponsored». */
+    private fun collectAdRects(node: AccessibilityNodeInfo?, out: MutableList<Rect>, depth: Int) {
+        if (node == null || depth > 30) return
+        if (node.isVisibleToUser) {
+            val isAd = labelsOf(node).any { label -> label.split(AD_SPLIT).any { it in AD_WORDS } }
+            if (isAd) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                out.add(r)
+            }
+        }
+        for (i in 0 until node.childCount) collectAdRects(node.getChild(i), out, depth + 1)
     }
 
     private fun collectClickable(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
@@ -461,10 +500,14 @@ class MosaediAccessibilityService : AccessibilityService() {
         private val SEND_WORDS = setOf("send", "إرسال", "ارسال")
         private val VOICE_CALL_HINTS = listOf("voice call", "audio call", "اتصال صوتي", "مكالمة صوتية", "مكالمه صوتيه", "صوتي")
         private val PLAY_HINTS = listOf("play video", "تشغيل الفيديو", "مشاهدة الفيديو")
-        private val CONFIRM_CALL_WORDS = setOf("call", "اتصال", "اتصل", "موافق", "ok").map { LocalCommands.normalize(it) }.toSet()
+        private val CONFIRM_CALL_WORDS = setOf("call", "اتصال", "اتصل", "مكالمة", "موافق", "ok", "start call").map { LocalCommands.normalize(it) }.toSet()
+        private val AD_WORDS = setOf("اعلان", "اعلانات", "ad", "ads", "sponsored", "ممول")
+        private val AD_SPLIT = Regex("[^\\p{L}\\p{N}]+")
+        @Volatile private var playStage = 0
 
         /** يطلب من الخدمة تنفيذ خطوة واحدة في واتساب خلال مهلة قصيرة. */
         fun expect(t: Task, timeoutMs: Long = 20_000L) {
+            playStage = 0
             task = t
             deadline = SystemClock.elapsedRealtime() + timeoutMs
             instance?.startPolling()
