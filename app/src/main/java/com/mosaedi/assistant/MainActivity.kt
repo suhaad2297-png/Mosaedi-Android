@@ -300,6 +300,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun submit(text: String, fromVoice: Boolean) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        DebugLog.add(this, "سمع", clean + if (fromVoice) " (صوت)" else " (كتابة)")
         tts.stop()
         voice.cancel()
         recorder.cancel()
@@ -366,6 +367,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             postUi { appendMessage(userMsg) }
 
             val kind = LocalCommands.match(clean)
+            DebugLog.add(this, "route", if (kind != null) "محلي:$kind" else "ذكاء اصطناعي")
             if (kind != null) {
                 val reply = localReply(kind)
                 val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, reply, isLocal = true)
@@ -386,6 +388,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             val history = db.messages(convId).takeLast(HISTORY_LIMIT).map { it.role to it.content }
             val result = AiClient.chatResult(prefs.backendUrl, prefs.appToken, history, prefs.assistantName)
             val action = result.action
+            DebugLog.add(this, "ai", "action=${action?.type} contact='${action?.contact}' text='${action?.text?.take(40)}' reply='${result.reply.take(60)}'")
             if (action != null) {
                 prepareActionOnWorker(convId, seq, action, permissionAlreadyAsked = false)
                 return
@@ -401,7 +404,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     /** يحضّر الإجراء (بحث جهات الاتصال...) على الخيط الخلفي ثم يطلب التأكيد من المستخدم. */
     private fun prepareActionOnWorker(convId: Long, seq: Int, action: ActionRequest, permissionAlreadyAsked: Boolean) {
-        when (val prepared = actions.prepare(action)) {
+        val preparedResult = actions.prepare(action)
+        DebugLog.add(this, "prepare", preparedResult.toString().take(200))
+        when (val prepared = preparedResult) {
             is ActionExecutor.Prepared.Failed -> {
                 val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, prepared.message, isLocal = true)
                 postUi { if (seq == requestSeq) deliverReply(m) }
@@ -556,6 +561,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     private fun onAiFailure(kind: AiException.Kind) {
+        DebugLog.add(this, "خطأ", "ai/stt kind=$kind")
         val message = UiText.aiError(this, kind)
         if (kind == AiException.Kind.NOT_CONFIGURED || kind == AiException.Kind.UNAUTHORIZED) {
             showError(message, getString(R.string.open_settings)) { startActivity(Intent(this, SettingsActivity::class.java)) }
@@ -592,10 +598,48 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     // ───────────── الأوامر المحلية ─────────────
 
-    private fun localReply(kind: LocalCommands.Kind): String = when (kind) {
-        LocalCommands.Kind.TIME -> getString(
-            R.string.local_time, SimpleDateFormat("hh:mm a", Locale("ar")).format(Date())
+    /** الوقت بالكلمات العربية (يتجنب أخطاء قراءة الأرقام في محركات النطق). */
+    private fun spokenTime(): String {
+        val cal = java.util.Calendar.getInstance()
+        val h24 = cal.get(java.util.Calendar.HOUR_OF_DAY)
+        val m = cal.get(java.util.Calendar.MINUTE)
+        val hours = arrayOf(
+            "الثانية عشرة", "الواحدة", "الثانية", "الثالثة", "الرابعة", "الخامسة",
+            "السادسة", "السابعة", "الثامنة", "التاسعة", "العاشرة", "الحادية عشرة"
         )
+        val ones = arrayOf(
+            "", "واحدة", "اثنتان", "ثلاث", "أربع", "خمس", "ست", "سبع", "ثمان", "تسع", "عشر",
+            "إحدى عشرة", "اثنتا عشرة", "ثلاث عشرة", "أربع عشرة", "خمس عشرة", "ست عشرة", "سبع عشرة", "ثمان عشرة", "تسع عشرة"
+        )
+        val tens = arrayOf("", "", "عشرون", "ثلاثون", "أربعون", "خمسون")
+        fun minutes(n: Int): String = when {
+            n < 20 -> ones[n]
+            n % 10 == 0 -> tens[n / 10]
+            else -> ones[n % 10] + " و" + tens[n / 10]
+        }
+        val nextHour = (h24 + 1) % 24
+        val spokenHour = hours[h24 % 12]
+        val part = when {
+            m == 0 -> "$spokenHour تمامًا"
+            m == 15 -> "$spokenHour والربع"
+            m == 30 -> "$spokenHour والنصف"
+            m == 45 -> hours[nextHour % 12] + " إلا ربعًا"
+            m < 30 -> "$spokenHour و" + minutes(m) + (if (m == 1) " دقيقة" else " دقيقة")
+            else -> hours[nextHour % 12] + " إلا " + minutes(60 - m) + " دقيقة"
+        }
+        val reference = if (m == 45 || m > 30) nextHour else h24
+        val period = when (reference) {
+            in 0..3 -> "ليلًا"
+            in 4..11 -> "صباحًا"
+            in 12..14 -> "ظهرًا"
+            in 15..17 -> "عصرًا"
+            else -> "مساءً"
+        }
+        return "$part $period"
+    }
+
+    private fun localReply(kind: LocalCommands.Kind): String = when (kind) {
+        LocalCommands.Kind.TIME -> getString(R.string.local_time, spokenTime())
         LocalCommands.Kind.DATE -> getString(
             R.string.local_date, SimpleDateFormat("EEEE، d MMMM yyyy", Locale("ar")).format(Date())
         )
@@ -679,6 +723,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             return
         }
         if (!heardSpeech) {
+            DebugLog.add(this, "stt", "لم يُلتقط كلام")
             retryListening(getString(R.string.err_didnt_hear))
             return
         }
@@ -690,6 +735,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 val text = AiClient.transcribe(prefs.backendUrl, prefs.appToken, wav, hint)
                 postUi {
                     if (seq != requestSeq) return@postUi
+                    DebugLog.add(this, "stt", "'$text' (wav=${wav.size / 1024}KB)")
                     if (text.isBlank() || isHallucination(text)) {
                         retryListening(getString(R.string.err_didnt_understand))
                     } else {
