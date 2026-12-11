@@ -54,11 +54,13 @@ class ActionExecutor(private val context: Context) {
         }
         if (missing.isNotEmpty()) return Prepared.NeedPermission(missing)
 
+        var maybe = false
         val contact: ContactResolver.Contact = if (direct != null) {
             ContactResolver.Contact(-1L, direct, direct)
         } else {
             when (val r = ContactResolver.find(context, action.contact)) {
                 is ContactResolver.Result.Found -> r.contact
+                is ContactResolver.Result.Maybe -> { maybe = true; r.contact }
                 is ContactResolver.Result.Ambiguous ->
                     return Prepared.Failed(context.getString(R.string.act_ambiguous, r.names.joinToString("، ")))
                 ContactResolver.Result.NotFound ->
@@ -66,7 +68,8 @@ class ActionExecutor(private val context: Context) {
             }
         }
 
-        val confirm = when (action.type) {
+        DebugLog.add(context, "contact", "قيل='${action.contact}' ← '${contact.name}' maybe=$maybe type=${action.type}")
+        val confirm = if (maybe) context.getString(R.string.confirm_maybe, action.contact, contact.name) else when (action.type) {
             TYPE_CALL -> context.getString(R.string.confirm_call, contact.name)
             TYPE_SMS -> context.getString(R.string.confirm_sms, contact.name, action.text)
             TYPE_WA_MESSAGE -> context.getString(R.string.confirm_wa_message, contact.name, action.text)
@@ -170,6 +173,7 @@ class ActionExecutor(private val context: Context) {
     /** يشغّل أغنية/مقطعًا: تطبيق الموسيقى الافتراضي أولًا، ثم نتائج يوتيوب (تطبيق أو متصفح). */
     private fun playMedia(query: String): Outcome {
         val q = query.trim()
+        armAutoPlay()
         // 1) تشغيل مباشر عبر تطبيق موسيقى يدعم البحث الصوتي
         try {
             val play = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
@@ -188,6 +192,11 @@ class ActionExecutor(private val context: Context) {
             start(Intent(Intent.ACTION_VIEW, url))
         }
         return Outcome(context.getString(R.string.act_youtube_results, q))
+    }
+
+    /** بعد فتح يوتيوب تضغط خدمة الوصول على أول نتيجة ليبدأ التشغيل فعلًا. */
+    private fun armAutoPlay() {
+        if (MosaediAccessibilityService.isEnabled(context)) MosaediAccessibilityService.expect(MosaediAccessibilityService.Task.PLAY, 30_000L)
     }
 
     private fun openApp(name: String): Outcome {
