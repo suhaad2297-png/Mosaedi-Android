@@ -1,36 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- تأكيد الإجراءات -->
-    <string name="confirm_call">هل أتصل بـ %1$s؟ قل نعم أو لا.</string>
-    <string name="confirm_sms">سأرسل رسالة نصية إلى %1$s تقول: %2$s. هل أرسلها؟ قل نعم أو لا.</string>
-    <string name="confirm_wa_message">سأرسل رسالة واتساب إلى %1$s تقول: %2$s. هل أرسلها؟ قل نعم أو لا.</string>
-    <string name="confirm_wa_call">هل أتصل بـ %1$s عبر واتساب؟ قل نعم أو لا.</string>
-    <string name="act_cancelled">تم الإلغاء.</string>
+    <string name="confirm_call">أتصل بـ %1$s؟ أكّد لي: أيوه ولا لا؟</string>
+    <string name="confirm_sms">أرسل رسالة نصية لـ %1$s تقول: %2$s. أكّد لي: أيوه ولا لا؟</string>
+    <string name="confirm_wa_message">أرسل رسالة واتساب لـ %1$s تقول: %2$s. أكّد لي: أيوه ولا لا؟</string>
+    <string name="confirm_wa_call">أتصل بـ %1$s على واتساب؟ أكّد لي: أيوه ولا لا؟</string>
+    <string name="act_cancelled">تمام، لغيت الطلب.</string>
 
     <!-- نتائج التنفيذ -->
-    <string name="act_calling">جارٍ الاتصال بـ %1$s.</string>
+    <string name="act_calling">قاعد أتصل بـ %1$s.</string>
     <string name="act_sms_sent">تم إرسال الرسالة النصية إلى %1$s.</string>
     <string name="act_sms_manual">فتحت تطبيق الرسائل والنص جاهز لـ %1$s. اضغط إرسال.</string>
     <string name="act_wa_sending">فتحت محادثة %1$s وسأضغط إرسال تلقائيًا.</string>
     <string name="act_wa_manual">فتحت محادثة %1$s والرسالة مكتوبة. اضغط زر الإرسال. ولإرسالها تلقائيًا قل: افتح إعدادات خدمة الوصول، ثم فعّل خدمة مساعدي.</string>
-    <string name="act_wa_calling">جارٍ الاتصال بـ %1$s عبر واتساب.</string>
+    <string name="act_wa_calling">قاعد أتصل بـ %1$s على واتساب.</string>
     <string name="act_wa_call_manual">فتحت محادثة %1$s. اضغط زر الاتصال الصوتي. ولتفعيل الاتصال التلقائي قل: افتح إعدادات خدمة الوصول.</string>
     <string name="act_app_opened">فتحت %1$s. التحكم داخل هذا التطبيق غير مدعوم بعد، فستكمل بنفسك.</string>
     <string name="act_wa_sent_confirmed">تم إرسال الرسالة عبر واتساب.</string>
 
     <!-- أخطاء الإجراءات -->
-    <string name="act_unknown">لم أفهم المهمة المطلوبة.</string>
-    <string name="act_no_contact">لم أفهم اسم الشخص. من تريد؟</string>
-    <string name="act_no_text">لم أفهم نص الرسالة. ماذا تريد أن تكتب؟</string>
+    <string name="act_unknown">ما فهمت طلبك. قوله بكلمات بسيطة.</string>
+    <string name="act_no_contact">ما فهمت اسم الشخص. مين تبي؟</string>
+    <string name="act_no_text">ما فهمت نص الرسالة. شنو تبي تكتب؟</string>
     <string name="act_no_app">لم أفهم اسم التطبيق.</string>
-    <string name="act_not_found">لم أجد %1$s في جهات الاتصال.</string>
+    <string name="act_not_found">ما لقيت %1$s في جهات الاتصال.</string>
     <string name="act_ambiguous">وجدت أكثر من اسم: %1$s. قل الاسم كاملًا.</string>
     <string name="act_bad_number">رقم %1$s غير صالح لواتساب. يجب أن يكون بصيغة دولية.</string>
     <string name="act_wa_missing">واتساب غير مثبّت على هذا الجهاز.</string>
     <string name="act_app_not_found">لم أجد تطبيقًا باسم %1$s.</string>
     <string name="act_permission_denied">لم يُمنح الإذن المطلوب. فعّله من إعدادات التطبيق ثم أعد المحاولة.</string>
     <string name="act_permission_needed">أحتاج إذنك لتنفيذ ذلك. وافق على الطلب الذي سيظهر.</string>
-    <string name="act_failed">تعذر تنفيذ المهمة.</string>
+    <string name="act_failed">ما قدرت أنفذ الطلب.</string>
 
     <!-- التعرف على الكلام عبر الخادم -->
     <string name="err_stt_unavailable">التعرف على الكلام عبر الخادم غير مفعّل، سأستخدم تعرف النظام.</string>
@@ -46,25 +46,25 @@
     <string name="settings_assistant_name_note">اختر الاسم الذي تحب أن تناديه به. يمكنك أيضًا قول: غيّر اسمك إلى …</string>
 
     <!-- الفتح التلقائي عند فتح الشاشة -->
-    <string name="auto_greeting">أنا %1$s، تفضل.</string>
-    <string name="autostart_on">تم. سأفتح وأستمع إليك كلما فتحت قفل الشاشة.</string>
+    <string name="auto_greeting">نعم، تفضّل</string>
+    <string name="autostart_on">تمام. أنشط في الخلفية عند فتح الشاشة، وناديني باسمي في أي وقت دون ما يفتح التطبيق.</string>
     <string name="autostart_off">تم إيقاف التشغيل التلقائي.</string>
     <string name="autostart_failed">تعذر تشغيل الخدمة الخلفية. جرّب من الإعدادات.</string>
     <string name="autostart_need_overlay">فعّلت الخدمة. للفتح التلقائي اسمح لمساعدي بالظهور فوق التطبيقات من الشاشة التي فتحتها لك.</string>
     <string name="settings_section_auto">التشغيل عند فتح الشاشة</string>
-    <string name="settings_autostart">افتح المساعد واستمع عند فتح قفل الشاشة</string>
+    <string name="settings_autostart">نشّط المساعد في الخلفية عند فتح الشاشة (دون فتح التطبيق)</string>
     <string name="settings_overlay_button">السماح بالظهور فوق التطبيقات</string>
     <string name="settings_battery_button">استثناء من توفير البطارية</string>
     <string name="settings_autostart_note">تعمل هذه الميزة بخدمة دائمة بإشعار. على بعض الأجهزة (مثل هواوي وشاومي) يلزم استثناء التطبيق من توفير البطارية وإلا يوقفه النظام.</string>
     <string name="screenon_ongoing_title">%1$s يعمل في الخلفية</string>
-    <string name="screenon_ongoing_text">ينتظر فتح قفل الشاشة ليستمع إليك.</string>
+    <string name="screenon_ongoing_text">نادِ «مساعدي» في أي وقت. الكشف على الجهاز فقط، دون رفع صوت قبل الاسم.</string>
     <string name="screenon_prompt_title">تحدث إلى %1$s</string>
     <string name="screenon_prompt_text">اضغط للبدء.</string>
     <string name="screenon_channel_ongoing">الخدمة الخلفية</string>
     <string name="screenon_channel_prompt">تنبيه بدء الاستماع</string>
 
-    <string name="act_no_media">ماذا تريد أن أشغّل؟</string>
-    <string name="act_playing">جارٍ تشغيل %1$s.</string>
+    <string name="act_no_media">شنو أشغّل لك؟</string>
+    <string name="act_playing">قاعد أشغّل %1$s.</string>
     <string name="act_youtube_results">فتحت نتائج %1$s في يوتيوب. اختر المقطع الأول من الشاشة.</string>
 
     <string name="status_yes">نعم</string>
@@ -75,7 +75,7 @@
 
     <!-- التحكم بالجهاز -->
     <string name="dev_need_service">للتحكم بالجهاز فعّل خدمة مساعدي من إعدادات إمكانية الوصول. سأفتحها لك الآن.</string>
-    <string name="dev_failed">تعذر تنفيذ الأمر.</string>
+    <string name="dev_failed">ما قدرت أنفذ الأمر.</string>
     <string name="dev_back">تم الرجوع.</string>
     <string name="dev_home">تم الانتقال إلى الشاشة الرئيسية.</string>
     <string name="dev_recents">فتحت التطبيقات الأخيرة.</string>
@@ -90,8 +90,8 @@
     <string name="dev_clicked">ضغطت على %1$s.</string>
     <string name="dev_typed">تمت الكتابة.</string>
     <string name="dev_no_field">لا أجد حقل كتابة على الشاشة. اضغط على الحقل أولًا.</string>
-    <string name="err_didnt_hear">لم أسمعك، تحدث من فضلك.</string>
-    <string name="err_didnt_understand">لم أفهم ما قلت، حاول مرة أخرى.</string>
+    <string name="err_didnt_hear">ما سمعتك زين. قولها مرة تانية.</string>
+    <string name="err_didnt_understand">ما فهمت عليك. قول طلبك بكلمات بسيطة.</string>
 
     <string name="confirm_maybe">لم أجد %1$s بالضبط. هل تقصد %2$s؟ قل نعم أو لا.</string>
     <string name="settings_debug_title">سجل التشخيص</string>

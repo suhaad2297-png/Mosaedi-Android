@@ -2,7 +2,10 @@ package com.mosaedi.assistant
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -14,6 +17,49 @@ class AiClientTest {
         assertNull(AiClient.normalizeBaseUrl("example.com"))
         assertNull(AiClient.normalizeBaseUrl("https://"))
         assertNull(AiClient.normalizeBaseUrl("ftp://example.com"))
+        // HTTP لخادم حقيقي مرفوض؛ للمحلي/المحاكي فقط
+        assertNull(AiClient.normalizeBaseUrl("http://example.com"))
+        assertNull(AiClient.normalizeBaseUrl("http://192.168.1.5:8787"))
+        assertEquals("http://localhost:8787", AiClient.normalizeBaseUrl("http://localhost:8787/"))
+        assertEquals("http://127.0.0.1:8787", AiClient.normalizeBaseUrl("http://127.0.0.1:8787"))
+    }
+
+    @Test fun hintGoesInHeaderNotUrl() {
+        val value = AiClient.hintHeaderValue("اتصل بـ، أمي، أحمد")
+        assertNotNull(value)
+        // Base64 لا يحتوي أسماء صريحة ولا مسافات/عربية خام تصلح لترويسة
+        assertFalse(value!!.contains("أمي"))
+        assertTrue(value.all { it.code < 128 })
+        val decoded = String(java.util.Base64.getDecoder().decode(value), Charsets.UTF_8)
+        assertEquals("اتصل بـ، أمي، أحمد", decoded)
+        assertNull(AiClient.hintHeaderValue("  "))
+    }
+
+    @Test fun debugLogRedactsSecretsAndNumbers() {
+        val out = DebugLog.redact("Authorization: Bearer abc123 token=xyz phone +966512345678 رمز التحقق 123456 https://x.example.com/v1?hint=secret")
+        assertFalse(out.contains("abc123"))
+        assertFalse(out.contains("xyz"))
+        assertFalse(out.contains("512345678"))
+        assertFalse(out.contains("123456"))
+        assertFalse(out.contains("hint=secret"))
+    }
+
+    @Test fun wavGainUsesPercentileNotPeak() {
+        // كلام خافت + نقرة واحدة عالية: الكسب يجب أن يرفع الكلام رغم النقرة
+        val recorder = WavRecorder(object : WavRecorder.Callback {
+            override fun onRecordingStarted() {}
+            override fun onRecordingFinished(wav: ByteArray?, heardSpeech: Boolean) {}
+        })
+        val samples = ShortArray(16000) { 300 }
+        samples[0] = 30000 // نقرة
+        val pcm = ByteArray(samples.size * 2)
+        samples.forEachIndexed { i, v ->
+            pcm[i * 2] = (v.toInt() and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((v.toInt() shr 8) and 0xFF).toByte()
+        }
+        val out = recorder.normalizeGain(pcm)
+        val mid = ((out[2001].toInt() shl 8) or (out[2000].toInt() and 0xFF)).toShort().toInt()
+        assertTrue("expected gain despite click, got $mid", mid > 3000)
     }
 
     @Test fun buildChatBodyHasMessagesAndNoSecrets() {
@@ -25,6 +71,27 @@ class AiClientTest {
         assertEquals("كيف حالك؟", arr.getJSONObject(2).getString("content"))
         assertEquals("ar", o.getString("lang"))
         assertEquals(false, body.contains("key", ignoreCase = true))
+    }
+
+    @Test fun buildChatBodyTrimsLongHistoryKeepingLatest() {
+        val history = (1..20).map { i ->
+            (if (i % 2 == 0) "assistant" else "user") to ("رسالة $i " + "ن".repeat(6000))
+        } + ("user" to "آخر سؤال")
+        val body = AiClient.buildChatBody(history, "نوره")
+        assertTrue(body.toByteArray(Charsets.UTF_8).size < 16 * 1024)
+        assertTrue(body.contains("آخر سؤال"))
+        assertFalse(body.contains("رسالة 1 "))
+    }
+
+    @Test fun chatRetryOnlyForPayloadErrorNotProviderQuota() {
+        assertFalse(AiClient.shouldRetryChat(502, 0))
+        assertFalse(AiClient.shouldRetryChat(500, 0))
+        assertFalse(AiClient.shouldRetryChat(502, 1))
+        assertFalse(AiClient.shouldRetryChat(401, 0))
+        assertFalse(AiClient.shouldRetryChat(429, 0))
+        assertTrue(AiClient.shouldRetryChat(413, 0))
+        assertTrue(AiClient.shouldRetryChat(400, 0))
+        assertEquals(AiException.Kind.SERVER, AiClient.statusError(502).kind)
     }
 
     @Test fun parseReplyOk() {
@@ -53,9 +120,32 @@ class AiClientTest {
         assertEquals("أمي", r.action?.contact)
     }
 
+    @Test fun parseHealthPublicAndDetailed() {
+        val publicHealth = AiClient.parseHealth("""{"ok":true}""")
+        assertTrue(publicHealth.ok)
+        assertNull(publicHealth.aiConfigured)
+        assertNull(publicHealth.model)
+        val detailed = AiClient.parseHealth("""{"ok":true,"aiConfigured":true,"model":"m"}""")
+        assertEquals(true, detailed.aiConfigured)
+        assertEquals("m", detailed.model)
+    }
+
     @Test fun parseResultWithoutAction() {
         val r = AiClient.parseResult("""{"reply":"مرحبا"}""")
         assertEquals("مرحبا", r.reply)
         assertNull(r.action)
     }
+    @Test fun minimalHistoryKeepsOnlyLatestUserMessage() {
+        val h = listOf("user" to "قديم", "assistant" to "رد", "user" to "آخر سؤال")
+        assertEquals(listOf("user" to "آخر سؤال"), AiClient.minimalHistory(h))
+        assertTrue(AiClient.minimalHistory(listOf("assistant" to "رد")).isEmpty())
+    }
+
+    @Test fun serverErrorNameWhitelisted() {
+        assertEquals("upstream_error", AiClient.serverErrorName("{\"error\":\"upstream_error\"}"))
+        assertEquals("unknown", AiClient.serverErrorName("{\"error\":\"secret text\"}"))
+        assertEquals("unknown", AiClient.serverErrorName("not json"))
+    }
+
 }
+

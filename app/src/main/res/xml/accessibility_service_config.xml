@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- تعمل على كل التطبيقات لتساعد المستخدم الكفيف على التحكم بالجهاز. لا ترسل شيئًا مما على الشاشة إلى أي خادم. -->
+<!--
+  تعمل على كل التطبيقات لأن أوامر الجهاز العامة (رجوع/قراءة شاشة/نقر بطلب صريح)
+  تحتاج ذلك، لكن الكود يحظر حزم البنوك/المحافظ/المصادقة وشاشات OTP وكلمات
+  المرور، ولا ينفذ مهام مراسلة/YouTube إلا داخل حزمها المعروفة وبعد تأكيد.
+  لا إيماءات ولا نقر بإحداثيات: ACTION_CLICK فقط على عناصر معروفة التسمية.
+  الإشعارات لا تُقرأ من هنا؛ مصدرها MosaediNotificationListenerService.
+  لا يُرسَل أي محتوى شاشة إلى أي خادم.
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/a11y_service_desc"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
@@ -7,4 +14,5 @@
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows|flagRequestFilterKeyEvents"
     android:canRetrieveWindowContent="true"
     android:canRequestFilterKeyEvents="true"
+    android:canPerformGestures="false"
     android:notificationTimeout="100" />
