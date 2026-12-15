@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         voice = VoiceController(this, this)
         tts = TtsController(this, this)
         recorder = WavRecorder(this)
-        actions = ActionExecutor(this)
+        actions = ActionExecutor(this, prefs)
         ActionExecutor.smsResultListener = { success, name ->
             postUi {
                 localAnnounce(when (success) {
@@ -164,7 +164,13 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 listenAfterSpeak = true
             }
         }
-        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        // بث نظام معفى من شرط علم التصدير على Android 14+، ومع ذلك لا
+        // يجوز أن يمنع فشل تسجيله فتح الواجهة على أي جهاز.
+        try {
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        } catch (e: Exception) {
+            DebugLog.add(this, "main", "فشل تسجيل مستقبل إطفاء الشاشة: ${e.javaClass.simpleName}")
+        }
         tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: Exception) { null }
 
         root = findViewById(R.id.root)
@@ -214,6 +220,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         loadConversation()
         setState(AssistantState.IDLE)
         ScreenOnService.installNotificationListener(this)
+        AiClient.warmUp(prefs.backendUrl, prefs.appToken, prefs.deviceId)
         handleResultIntent(intent)
         handleAutoListenIntent(intent)
         ensureBackgroundService()
@@ -233,7 +240,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = wanted.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         flags.edit().putBoolean("asked_permissions", true).apply()
-        if (missing.isNotEmpty()) startupPermissions.launch(missing.toTypedArray())
+        if (missing.isNotEmpty()) {
+            try { startupPermissions.launch(missing.toTypedArray()) } catch (e: Exception) {
+                DebugLog.add(this, "main", "فشل طلب أذونات البدء: ${e.javaClass.simpleName}")
+            }
+        }
     }
 
     /**
@@ -257,7 +268,19 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         val now = System.currentTimeMillis()
         if (now - lastSetupWarnAt < 60_000) return
         val missing = ScreenOnService.criticalSetupMissing(this)
-        if (missing.isEmpty()) return
+        if (missing.isEmpty()) {
+            // اكتمل الإعداد: امسح بصمة التنبيه حتى لا يعود إلا لنقص جديد
+            if (prefs.setupWarnSignature.isNotEmpty()) prefs.setupWarnSignature = ""
+            return
+        }
+        // لا تنبيه كل رجوع: مرة واحدة لكل مجموعة نقص حقيقية، ثم بعد يوم
+        // كامل على الأكثر، والبصمة محفوظة فلا يصفّرها موت العملية.
+        val signature = missing.joinToString("|")
+        if (signature == prefs.setupWarnSignature &&
+            now - prefs.setupWarnAt < 24 * 60 * 60_000L
+        ) return
+        prefs.setupWarnSignature = signature
+        prefs.setupWarnAt = now
         lastSetupWarnAt = now
         Snackbar.make(root, "إعداد الخلفية ناقص: " + missing.joinToString("، "), Snackbar.LENGTH_LONG)
             .setAction(getString(R.string.open_settings)) {
@@ -342,6 +365,13 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             listenAfterSpeak = true
             setState(AssistantState.SPEAKING)
             tts.speak(getString(R.string.auto_greeting, prefs.assistantName), prefs.speechRate, prefs.pitch)
+            // محرك نطق بطيء/عالق لا يمنع الاستماع: بعد 4 ثوانٍ نستمع على أي حال
+            uiHandler.postDelayed({
+                if (listenAfterSpeak && state == AssistantState.SPEAKING) {
+                    DebugLog.add(this, "auto", "مهلة الترحيب انتهت؛ بدء الاستماع")
+                    requestListening()
+                }
+            }, 4_000L)
         } else {
             requestListening()
         }
@@ -350,8 +380,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     override fun onResume() {
         super.onResume()
         ScreenOnService.noteMainForeground()
-        ensureBackgroundService()
-        warnSetupIncomplete()
+        // خدمة خلفية أو تنبيه إعداد لا يجوز أن يُسقطا الواجهة عند الفتح
+        try { ensureBackgroundService() } catch (e: Exception) {
+            DebugLog.add(this, "main", "فشل ضمان الخدمة عند الاستئناف: ${e.javaClass.simpleName}")
+        }
+        if (!::toolbarView.isInitialized || !::root.isInitialized) return
+        try { warnSetupIncomplete() } catch (e: Exception) { /* تنبيه اختياري */ }
         toolbarView.title = prefs.assistantName
         if (prefs.currentConversationId != conversationId) {
             conversationId = prefs.currentConversationId
@@ -368,8 +402,10 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             voice.cancel()
             setState(AssistantState.IDLE)
         }
-        tts.stop()
-        if (state == AssistantState.SPEAKING || state == AssistantState.ERROR) setState(AssistantState.IDLE)
+        // لا نوقف النطق عند مغادرة الواجهة: كان صوتها يختفي عند فتح
+        // مقطع/تطبيق آخر ثم يرجع متقطعًا. النطق قصير وتركيز الصوت
+        // يوقف الوسائط مؤقتًا ثم يعيدها.
+        if (state == AssistantState.ERROR) setState(AssistantState.IDLE)
         super.onStop()
     }
 
@@ -392,7 +428,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private fun loadConversation() {
         val id = conversationId
         executor.execute {
-            val list = if (db.conversationExists(id)) db.messages(id) else emptyList()
+            // استثناء غير ملتقط على خيط خلفي يقتل العملية كلها؛ قاعدة
+            // بيانات تالفة/قديمة لا يجوز أن تمنع فتح الواجهة.
+            val list = try {
+                if (db.conversationExists(id)) db.messages(id) else emptyList()
+            } catch (e: Exception) {
+                DebugLog.add(this, "main", "فشل تحميل المحادثة: ${e.javaClass.simpleName}")
+                emptyList()
+            }
             postUi {
                 if (id != conversationId) return@postUi
                 adapter.submit(list)
@@ -491,6 +534,22 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
         }
 
+        // «شغل الأغنية» وحده: نفّذ آخر طلب قريب، أو اسأل سؤالًا واحدًا قصيرًا
+        if (CommandParser.isBarePlayRequest(clean)) {
+            val last = prefs.lastMediaQuery
+            val recent = last.isNotBlank() &&
+                System.currentTimeMillis() - prefs.lastMediaAt < 30 * 60_000L
+            if (recent) {
+                startLocalAction(clean, ActionRequest(
+                    ActionExecutor.TYPE_PLAY_MEDIA, "", last, TargetApp.YOUTUBE.id
+                ))
+            } else {
+                listenAfterSpeak = lastWasVoice
+                localExchange(clean, "شنو أشغّل لك؟ قول اسم الأغنية أو السورة.")
+            }
+            return
+        }
+
         // نية محلية سودانية/عربية دون إنترنت قبل الذكاء الاصطناعي
         val intent = CommandParser.parseIntent(clean)
         if (intent != null) {
@@ -518,6 +577,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (LocalCommands.match(clean) == null) {
             val play = CommandParser.parsePlay(clean)
             if (play != null) {
+                prefs.lastMediaQuery = play.text
                 startLocalAction(clean, play)
                 return
             }
@@ -583,9 +643,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                     localExchange(userText, if (text.isNullOrBlank()) "آخر رسالة من $sender، وما فيها نص أقرأه." else "رسالة من $sender: $text")
                 }
             }
-            is LocalIntent.OpenApp, is LocalIntent.PlayMedia -> {
+            is LocalIntent.OpenApp, is LocalIntent.PlayMedia, is LocalIntent.OpenChat -> {
+                if (intent is LocalIntent.PlayMedia) prefs.lastMediaQuery = intent.query
                 val req = CommandParser.toActionRequest(intent)
-                if (req != null) startLocalAction(userText, req) else localExchange(userText, "ما قدرت أفتح المطلوب.")
+                if (req != null) startLocalAction(userText, req)
+                else localExchange(userText, "ما عرفت اسم الشخص أو التطبيق. قول الاسم وواتس ولا بوتيم ولا إيمو.")
             }
             is LocalIntent.Call, is LocalIntent.SendMessage -> {
                 val req = CommandParser.toActionRequest(intent)
@@ -801,7 +863,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     private fun onAiFailure(kind: AiException.Kind) {
-        DebugLog.add(this, "خطأ", "ai/stt kind=$kind")
+        DebugLog.add(this, "خطأ", "ai/stt kind=$kind ${AiClient.lastChatDiagnostic}")
         val message = UiText.aiError(this, kind)
         if (kind == AiException.Kind.NOT_CONFIGURED || kind == AiException.Kind.UNAUTHORIZED) {
             showError(message, getString(R.string.open_settings)) { startActivity(Intent(this, SettingsActivity::class.java)) }
@@ -838,51 +900,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     // ───────────── الأوامر المحلية ─────────────
 
-    /** الوقت بالكلمات العربية (يتجنب أخطاء قراءة الأرقام في محركات النطق). */
-    private fun spokenTime(): String {
-        val cal = java.util.Calendar.getInstance()
-        val h24 = cal.get(java.util.Calendar.HOUR_OF_DAY)
-        val m = cal.get(java.util.Calendar.MINUTE)
-        val hours = arrayOf(
-            "الثانية عشرة", "الواحدة", "الثانية", "الثالثة", "الرابعة", "الخامسة",
-            "السادسة", "السابعة", "الثامنة", "التاسعة", "العاشرة", "الحادية عشرة"
-        )
-        val ones = arrayOf(
-            "", "واحدة", "اثنتان", "ثلاث", "أربع", "خمس", "ست", "سبع", "ثمان", "تسع", "عشر",
-            "إحدى عشرة", "اثنتا عشرة", "ثلاث عشرة", "أربع عشرة", "خمس عشرة", "ست عشرة", "سبع عشرة", "ثمان عشرة", "تسع عشرة"
-        )
-        val tens = arrayOf("", "", "عشرون", "ثلاثون", "أربعون", "خمسون")
-        fun minutes(n: Int): String = when {
-            n < 20 -> ones[n]
-            n % 10 == 0 -> tens[n / 10]
-            else -> ones[n % 10] + " و" + tens[n / 10]
-        }
-        val nextHour = (h24 + 1) % 24
-        val spokenHour = hours[h24 % 12]
-        val part = when {
-            m == 0 -> "$spokenHour تمامًا"
-            m == 15 -> "$spokenHour والربع"
-            m == 30 -> "$spokenHour والنصف"
-            m == 45 -> hours[nextHour % 12] + " إلا ربعًا"
-            m < 30 -> "$spokenHour و" + minutes(m) + (if (m == 1) " دقيقة" else " دقيقة")
-            else -> hours[nextHour % 12] + " إلا " + minutes(60 - m) + " دقيقة"
-        }
-        val reference = if (m == 45 || m > 30) nextHour else h24
-        val period = when (reference) {
-            in 0..3 -> "ليلًا"
-            in 4..11 -> "صباحًا"
-            in 12..14 -> "ظهرًا"
-            in 15..17 -> "عصرًا"
-            else -> "مساءً"
-        }
-        return "$part $period"
-    }
+    /** الوقت من ساعة الجهاز ومنطقته الزمنية، بلهجة بيضاء (انظر SpokenTime). */
+    private fun spokenTime(): String = SpokenTime.now()
 
     private fun localReply(kind: LocalCommands.Kind): String = when (kind) {
-        LocalCommands.Kind.TIME -> getString(R.string.local_time, spokenTime())
-        LocalCommands.Kind.DATE -> getString(
-            R.string.local_date, SimpleDateFormat("EEEE، d MMMM yyyy", Locale("ar")).format(Date())
-        )
+        LocalCommands.Kind.TIME -> spokenTime()
+        LocalCommands.Kind.DATE -> SpokenTime.today()
         LocalCommands.Kind.BATTERY -> {
             val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -933,12 +956,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             // نعمل عبر الخادم: يصلح على الأجهزة التي لا تحتوي خدمة تعرف على الكلام من Google
             usingRecorder = true
             setState(AssistantState.LISTENING)
-            tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
             uiHandler.postDelayed({
                 if (state == AssistantState.LISTENING && usingRecorder && !recorder.isRecording) {
                     recorder.start(prefs.silenceStopMs)
                 }
-            }, 180)
+            }, 120)
             return
         }
         if (voice.isAvailable()) {
@@ -1005,9 +1028,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     /** تلميح للتعرف على الكلام: أسماء أشخاص من جهات الاتصال + كلمات الأوامر الشائعة. */
     private fun buildSttHint(): String {
         val names = if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
-            ContactResolver.sampleNames(this, 15) else emptyList()
-        val base = "اتصل بـ، أرسل رسالة واتساب إلى، شغّل أغنية، ${prefs.assistantName}"
-        return if (names.isEmpty()) base else base + "، " + names.joinToString("، ")
+            ContactResolver.sampleNamesWithPronunciation(this, 25) else emptyList()
+        return ContactResolver.sttHint(names)
     }
 
     private fun onSttFailure(kind: AiException.Kind) {
@@ -1077,8 +1099,29 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         bar.show()
     }
 
+    private val thinkingProgress = Runnable {
+        if (state == AssistantState.THINKING && prefs.speakReplies) {
+            tts.speak("لسه شغال على طلبك، انتظر شوي.", prefs.speechRate, prefs.pitch)
+            uiHandler.postDelayed(thinkingProgressLate, 14_000L)
+        }
+    }
+    private val thinkingProgressLate = Runnable {
+        if (state == AssistantState.THINKING && prefs.speakReplies) {
+            tts.speak("الخادم يتأخر، غالبًا يبدأ من جديد.", prefs.speechRate, prefs.pitch)
+        }
+    }
+
     private fun setState(newState: AssistantState) {
+        val previous = state
         state = newState
+        if (newState == AssistantState.THINKING && previous != AssistantState.THINKING) {
+            uiHandler.removeCallbacks(thinkingProgress)
+            uiHandler.removeCallbacks(thinkingProgressLate)
+            uiHandler.postDelayed(thinkingProgress, 6_000L)
+        } else if (newState != AssistantState.THINKING) {
+            uiHandler.removeCallbacks(thinkingProgress)
+            uiHandler.removeCallbacks(thinkingProgressLate)
+        }
         val (textRes, colorRes) = when (newState) {
             AssistantState.IDLE -> R.string.state_idle to R.color.status_idle_bg
             AssistantState.LISTENING -> R.string.state_listening to R.color.status_listening_bg
@@ -1148,14 +1191,9 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
          * في المحادثة وتعيد true؛ وإلا false ليتولى ScreenOnService الإشعار.
          */
         fun announceNotification(text: String): Boolean {
-            val activity = instance?.get() ?: return false
-            if (activity.isFinishing || activity.isDestroyed) return false
-            // لا نتكلم فوق المستخدم وهو يتحدث/ينتظر ردًا؛ يصل الإعلان كإشعار بدلًا من ذلك
-            if (activity.state == AssistantState.LISTENING || activity.state == AssistantState.THINKING) return false
-            activity.runOnUiThread {
-                if (!activity.isFinishing && !activity.isDestroyed) activity.localAnnounce(text)
-            }
-            return true
+            // لا كلام غير مطلوب: الإشعار الوارد يصل إشعارًا صامتًا،
+            // ويقرأه المساعد فقط عند مناداته وطلب القراءة.
+            return false
         }
         private const val MAX_SILENT_RETRIES = 2
         private const val HISTORY_LIMIT = 20

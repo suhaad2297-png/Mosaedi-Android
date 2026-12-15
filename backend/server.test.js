@@ -57,13 +57,12 @@ test('الدردشة تُرجع رد المزوّد وترسل المفتاح ل
   assert.equal(r.status, 200);
   assert.equal(JSON.parse(text).reply, 'أهلًا بك! أنا بخير.');
   assert.ok(!text.includes(SECRET_KEY), 'المفتاح يجب ألا يظهر في الرد');
-  // استدعاءان للمزوّد: استخراج النية ثم الدردشة العادية، والمفتاح يذهب للمزوّد فقط في الاثنين
-  assert.equal(s.seen.length, 2);
+  // استدعاء واحد للمزوّد: نية أو دردشة، حتى لا تُستهلك حصة Groq مرتين
+  assert.equal(s.seen.length, 1);
   assert.ok(s.seen[0].body.system.includes('محلّل نوايا'));
+  assert.ok(s.seen[0].body.system.includes('الرد الكامل'));
   assert.equal(s.seen[0].headers['x-api-key'], SECRET_KEY);
-  assert.equal(s.seen[1].headers['x-api-key'], SECRET_KEY);
-  assert.equal(s.seen[1].body.messages[0].content, 'مرحبا');
-  assert.ok(s.seen[1].body.system.includes('مساعدي'));
+  assert.equal(s.seen[0].body.messages[0].content, 'مرحبا');
   s.close();
 });
 
@@ -98,6 +97,25 @@ test('خطأ المزوّد يتحول إلى 502 بدون تسريب تفاصي
   const t = await r.text();
   assert.equal(r.status, 502);
   assert.ok(!t.includes(SECRET_KEY));
+  assert.equal(s.seen.length, 1, 'عطل المزوّد لا يطلق استدعاء ثانيًا');
+  s.close();
+});
+
+test('حد معدل المزوّد يصل 429 ولا يُستدعى مرتين', async () => {
+  const s = await setup({ upstreamStatus: 429 });
+  const r = await s.call('/v1/chat', { body: { messages: [{ role: 'user', content: 'x' }] } });
+  assert.equal(r.status, 429);
+  assert.equal((await r.json()).error, 'rate_limited');
+  assert.equal(s.seen.length, 1);
+  s.close();
+});
+
+test('رفض مفتاح المزوّد يظهر 503 مميزًا لا 502 عامًا', async () => {
+  const s = await setup({ upstreamStatus: 401 });
+  const r = await s.call('/v1/chat', { body: { messages: [{ role: 'user', content: 'x' }] } });
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error, 'provider_auth_error');
+  assert.equal(s.seen.length, 1);
   s.close();
 });
 
@@ -321,7 +339,7 @@ test('الدردشة: مرحلة النية تحول «شغل أغنية» إل�
   app.close(); upstream.close();
 });
 
-test('الدردشة: إن لم توجد نية تُكمل الدردشة العادية', async () => {
+test('الدردشة: إن لم توجد نية يرد الاستدعاء نفسه', async () => {
   const seen = [];
   const upstream = http.createServer((req, res) => {
     const chunks = [];
@@ -331,7 +349,7 @@ test('الدردشة: إن لم توجد نية تُكمل الدردشة الع
       const isIntent = body.system.includes('محلّل نوايا');
       seen.push(isIntent ? 'intent' : 'chat');
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ content: [{ type: 'text', text: isIntent ? '{"intent":"none"}' : 'عاصمة فرنسا باريس.' }] }));
+      res.end(JSON.stringify({ content: [{ type: 'text', text: isIntent ? '{"intent":"none","say":"عاصمة فرنسا باريس."}' : 'عاصمة فرنسا باريس.' }] }));
     });
   });
   const upPort = await listen(upstream);
@@ -344,7 +362,7 @@ test('الدردشة: إن لم توجد نية تُكمل الدردشة الع
   const j = await r.json();
   assert.equal(j.reply, 'عاصمة فرنسا باريس.');
   assert.equal(j.action, undefined);
-  assert.deepEqual(seen, ['intent', 'chat']);
+  assert.deepEqual(seen, ['intent']); // استدعاء واحد يرد على الدردشة أيضًا
   app.close(); upstream.close();
 });
 

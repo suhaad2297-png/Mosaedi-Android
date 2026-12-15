@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * عند غياب التطبيق أو فشل خطوة لا يُحوَّل الطلب إلى تطبيق آخر أبدًا،
  * وتكون النتيجة المنطوقة صريحة بما حدث وما لم يحدث.
  */
-class ActionExecutor(private val context: Context) {
+class ActionExecutor(private val context: Context, private val aliasStore: ContactAliasStore? = null) {
 
     data class Plan(val action: ActionRequest, val contact: ContactResolver.Contact?, val confirmText: String)
 
@@ -53,6 +53,9 @@ class ActionExecutor(private val context: Context) {
         }
         if (action.type !in CONTACT_TYPES) return Prepared.Failed(context.getString(R.string.act_unknown))
         if (action.contact.isBlank()) return Prepared.Failed(context.getString(R.string.act_no_contact))
+        if (action.type.endsWith("_open_chat") && action.app.isBlank()) {
+            return Prepared.Failed("ما عرفت التطبيق. قول واتس ولا بوتيم ولا إيمو.")
+        }
         if ((action.type == TYPE_SMS || action.type.endsWith("_message")) && action.text.isBlank()) {
             return Prepared.Failed(context.getString(R.string.act_no_text))
         }
@@ -71,7 +74,21 @@ class ActionExecutor(private val context: Context) {
         val contact: ContactResolver.Contact = if (direct != null) {
             ContactResolver.Contact(-1L, direct, direct)
         } else {
-            when (val r = ContactResolver.find(context, action.contact)) {
+            when (val r = ContactResolver.findDetailed(context, action.contact, aliasStore).let { detailed ->
+                when (detailed) {
+                    is ContactResolver.Resolution.Unique -> ContactResolver.Result.Found(
+                        ContactResolver.Contact(detailed.contact.id, detailed.contact.displayName,
+                            detailed.contact.numbers.firstOrNull()?.number.orEmpty()))
+                    is ContactResolver.Resolution.Maybe -> ContactResolver.Result.Maybe(
+                        ContactResolver.Contact(detailed.candidate.contact.id, detailed.candidate.contact.displayName,
+                            detailed.candidate.contact.numbers.firstOrNull()?.number.orEmpty()))
+                    is ContactResolver.Resolution.MultipleNumbers -> ContactResolver.Result.Ambiguous(
+                        detailed.contact.numbers.map { "${detailed.contact.displayName} – آخره ${it.lastDigits}" })
+                    is ContactResolver.Resolution.Ambiguous -> ContactResolver.Result.Ambiguous(
+                        detailed.candidates.map { it.contact.displayName })
+                    ContactResolver.Resolution.NotFound -> ContactResolver.Result.NotFound
+                }
+            }) {
                 is ContactResolver.Result.Found -> r.contact
                 is ContactResolver.Result.Maybe -> { maybe = true; r.contact }
                 is ContactResolver.Result.Ambiguous ->
@@ -90,6 +107,8 @@ class ActionExecutor(private val context: Context) {
             TYPE_SMS -> context.getString(R.string.confirm_sms, contact.name, action.text)
             TYPE_WA_MESSAGE -> context.getString(R.string.confirm_wa_message, contact.name, action.text)
             TYPE_WA_CALL -> context.getString(R.string.confirm_wa_call, contact.name)
+            TYPE_WA_OPEN_CHAT, TYPE_IMO_OPEN_CHAT, TYPE_BOTIM_OPEN_CHAT ->
+                "أفتح محادثة ${contact.name} في ${app?.displayName}؟ قول أيوه للفتح، أو لا للإلغاء."
             else -> if (action.type.endsWith("_message")) {
                 "سأرسل رسالة ${app?.displayName} إلى ${contact.name} تقول: ${action.text}. هل أرسلها؟ قل نعم أو لا."
             } else {
@@ -112,6 +131,9 @@ class ActionExecutor(private val context: Context) {
             TYPE_IMO_CALL -> messengerCall(MessengerApp.IMO, plan.contact!!)
             TYPE_BOTIM_MESSAGE -> messengerMessage(MessengerApp.BOTIM, plan.contact!!, plan.action.text)
             TYPE_BOTIM_CALL -> messengerCall(MessengerApp.BOTIM, plan.contact!!)
+            TYPE_WA_OPEN_CHAT -> messengerOpenChat(MessengerApp.WHATSAPP, plan.contact!!)
+            TYPE_IMO_OPEN_CHAT -> messengerOpenChat(MessengerApp.IMO, plan.contact!!)
+            TYPE_BOTIM_OPEN_CHAT -> messengerOpenChat(MessengerApp.BOTIM, plan.contact!!)
             else -> Outcome(context.getString(R.string.act_unknown), false)
         }
     } catch (e: SecurityException) {
@@ -244,7 +266,7 @@ class ActionExecutor(private val context: Context) {
                 A11yTaskSpec(
                     kind = A11yTaskKind.SEND_MESSAGE,
                     app = app,
-                    expectedNames = listOf(c.name),
+                    expectedNames = listOf(c.name) + ContactResolver.transliterationVariants(c.name),
                     expectedNumber = c.number,
                     expectedText = text,
                     timeoutMs = 15_000L
@@ -298,7 +320,7 @@ class ActionExecutor(private val context: Context) {
                 A11yTaskSpec(
                     kind = A11yTaskKind.VOICE_CALL,
                     app = app,
-                    expectedNames = listOf(c.name),
+                    expectedNames = listOf(c.name) + ContactResolver.transliterationVariants(c.name),
                     expectedNumber = c.number,
                     timeoutMs = 15_000L
                 )
@@ -314,6 +336,35 @@ class ActionExecutor(private val context: Context) {
         )
     }
 
+    /** بحث وفتح محادثة فقط؛ خدمة الوصول تتحقق من العنوان قبل إعلان الفتح. */
+    private fun messengerOpenChat(app: MessengerApp, c: ContactResolver.Contact): Outcome {
+        val pkg = installedPackage(app) ?: return missingOutcome(app)
+        val auto = MosaediAccessibilityService.isEnabled(context)
+        val launch: Intent = if (app == MessengerApp.WHATSAPP) {
+            whatsappChatIntent(pkg, c, null)
+                ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
+        } else {
+            context.packageManager.getLaunchIntentForPackage(pkg)
+                ?: return Outcome("تعذر فتح ${app.displayName}. لم أفتح محادثة أحد.", false)
+        }
+        if (auto) {
+            MosaediAccessibilityService.expect(
+                A11yTaskSpec(
+                    kind = A11yTaskKind.OPEN_CHAT,
+                    app = app,
+                    expectedNames = listOf(c.name) + ContactResolver.transliterationVariants(c.name),
+                    expectedNumber = c.number,
+                    timeoutMs = 15_000L
+                )
+            )
+        }
+        start(launch)
+        return Outcome(
+            if (auto) "أبحث عن محادثة ${c.name} في ${app.displayName} وأتحقق من عنوانها قبل إعلان فتحها."
+            else "فتحت ${app.displayName} فقط. بدون خدمة الوصول لا أستطيع التأكد أن محادثة ${c.name} هي المفتوحة."
+        )
+    }
+
     // ───────────── YouTube وفتح التطبيقات ─────────────
 
     /**
@@ -321,7 +372,8 @@ class ActionExecutor(private val context: Context) {
      * لا تشغيل عبر تطبيق موسيقى آخر ولا نقر أول نتيجة.
      */
     private fun playMedia(query: String): Outcome {
-        val q = query.trim()
+        // تصحيح أخطاء تعرف متوقعة حتى لو جاء الطلب من الذكاء الاصطناعي
+        val q = CommandParser.correctMediaQuery(query.trim())
         val url = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
         val youtubeInstalled = try {
             context.packageManager.getPackageInfo(YOUTUBE_PACKAGE, 0); true
@@ -336,7 +388,7 @@ class ActionExecutor(private val context: Context) {
                 A11yTaskSpec(
                     kind = A11yTaskKind.PLAY_YOUTUBE,
                     query = q,
-                    timeoutMs = 15_000L
+                    timeoutMs = 45_000L
                 )
             )
         }
@@ -409,6 +461,9 @@ class ActionExecutor(private val context: Context) {
         const val TYPE_IMO_CALL = "imo_call"
         const val TYPE_BOTIM_MESSAGE = "botim_message"
         const val TYPE_BOTIM_CALL = "botim_call"
+        const val TYPE_WA_OPEN_CHAT = "whatsapp_open_chat"
+        const val TYPE_IMO_OPEN_CHAT = "imo_open_chat"
+        const val TYPE_BOTIM_OPEN_CHAT = "botim_open_chat"
         const val TYPE_OPEN_APP = "open_app"
         const val TYPE_PLAY_MEDIA = "play_media"
         const val YOUTUBE_PACKAGE = "com.google.android.youtube"
@@ -427,13 +482,14 @@ class ActionExecutor(private val context: Context) {
 
         private val CONTACT_TYPES = setOf(
             TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL,
-            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL,
+            TYPE_WA_OPEN_CHAT, TYPE_IMO_OPEN_CHAT, TYPE_BOTIM_OPEN_CHAT
         )
 
         fun messengerAppFor(type: String): MessengerApp? = when (type) {
-            TYPE_WA_MESSAGE, TYPE_WA_CALL -> MessengerApp.WHATSAPP
-            TYPE_IMO_MESSAGE, TYPE_IMO_CALL -> MessengerApp.IMO
-            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL -> MessengerApp.BOTIM
+            TYPE_WA_MESSAGE, TYPE_WA_CALL, TYPE_WA_OPEN_CHAT -> MessengerApp.WHATSAPP
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_IMO_OPEN_CHAT -> MessengerApp.IMO
+            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL, TYPE_BOTIM_OPEN_CHAT -> MessengerApp.BOTIM
             else -> null
         }
 

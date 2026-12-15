@@ -73,6 +73,38 @@ class ActionSafetyTest {
         assertEquals(-1, YoutubePick.pickIndex("سورة الكهف", candidates))
     }
 
+    @Test
+    fun youtubeScreenshotScenarioAdSuggestionWrongSongThenMatch() {
+        // محاكاة لقطة اختبار حقيقي: بحث «برج الحوت العمر دياب»
+        val candidates = listOf(
+            YoutubePick.Candidate("هل تقصد: برج الحوت لعمرو دياب", isAd = false, top = 260),
+            YoutubePick.Candidate(
+                "الاغنيه دي محدش سمعها والا وبكي من قلبه بجد | Othman · إعلان | 3:12",
+                isAd = true, top = 420
+            ),
+            YoutubePick.Candidate(
+                "عمرو دياب - يا أجمل عيون (كلمات) | Sony Music Middle East | 3:42",
+                isAd = false, top = 1250
+            ),
+            YoutubePick.Candidate(
+                "برج الحوت - عمرو دياب | Amr Diab | 4:10",
+                isAd = false, top = 2050
+            )
+        )
+        // «العمر» خطأ تعرف عن «عمرو»؛ النتيجة الصحيحة أسفل، لا الإعلان ولا الاقتراح
+        assertEquals(3, YoutubePick.pickIndex("برج الحوت العمر دياب", candidates))
+        // أغنية أخرى للفنان نفسه وحدها ليست مطابقة لاسم الأغنية المطلوبة
+        assertEquals(-1, YoutubePick.pickIndex("برج الحوت العمر دياب", candidates.take(3)))
+    }
+
+    @Test
+    fun youtubeFuzzyTokenMatchesSttErrors() {
+        assertTrue(TitleMatching.queryMatches("برج الحوت العمر دياب", "برج الحوت - عمرو دياب"))
+        assertTrue(TitleMatching.tokenMatchScore("العمر", "عمرو") > 0.0)
+        assertTrue(TitleMatching.tokenMatchScore("شغف", "شغل") > 0.0)
+        assertEquals(0.0, TitleMatching.tokenMatchScore("الحوت", "عيون"), 0.001)
+    }
+
     // ── أمان إمكانية الوصول ──
 
     @Test

@@ -73,6 +73,27 @@ class AiClientTest {
         assertEquals(false, body.contains("key", ignoreCase = true))
     }
 
+    @Test fun buildChatBodyTrimsLongHistoryKeepingLatest() {
+        val history = (1..20).map { i ->
+            (if (i % 2 == 0) "assistant" else "user") to ("رسالة $i " + "ن".repeat(6000))
+        } + ("user" to "آخر سؤال")
+        val body = AiClient.buildChatBody(history, "نوره")
+        assertTrue(body.toByteArray(Charsets.UTF_8).size < 16 * 1024)
+        assertTrue(body.contains("آخر سؤال"))
+        assertFalse(body.contains("رسالة 1 "))
+    }
+
+    @Test fun chatRetryOnlyForPayloadErrorNotProviderQuota() {
+        assertFalse(AiClient.shouldRetryChat(502, 0))
+        assertFalse(AiClient.shouldRetryChat(500, 0))
+        assertFalse(AiClient.shouldRetryChat(502, 1))
+        assertFalse(AiClient.shouldRetryChat(401, 0))
+        assertFalse(AiClient.shouldRetryChat(429, 0))
+        assertTrue(AiClient.shouldRetryChat(413, 0))
+        assertTrue(AiClient.shouldRetryChat(400, 0))
+        assertEquals(AiException.Kind.SERVER, AiClient.statusError(502).kind)
+    }
+
     @Test fun parseReplyOk() {
         assertEquals("تمام", AiClient.parseReply("""{"reply":"  تمام "}"""))
     }
@@ -114,4 +135,17 @@ class AiClientTest {
         assertEquals("مرحبا", r.reply)
         assertNull(r.action)
     }
+    @Test fun minimalHistoryKeepsOnlyLatestUserMessage() {
+        val h = listOf("user" to "قديم", "assistant" to "رد", "user" to "آخر سؤال")
+        assertEquals(listOf("user" to "آخر سؤال"), AiClient.minimalHistory(h))
+        assertTrue(AiClient.minimalHistory(listOf("assistant" to "رد")).isEmpty())
+    }
+
+    @Test fun serverErrorNameWhitelisted() {
+        assertEquals("upstream_error", AiClient.serverErrorName("{\"error\":\"upstream_error\"}"))
+        assertEquals("unknown", AiClient.serverErrorName("{\"error\":\"secret text\"}"))
+        assertEquals("unknown", AiClient.serverErrorName("not json"))
+    }
+
 }
+

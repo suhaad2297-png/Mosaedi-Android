@@ -30,7 +30,9 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
 
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private var engine: TextToSpeech? = TextToSpeech(appContext, this)
+    // بعض الأجهزة (هواوي بلا محرك نطق مثلًا) قد ترمي عند إنشاء المحرك؛
+    // فشل النطق لا يجوز أن يمنع فتح التطبيق، ومهلة التهيئة تبلّغ الفشل.
+    private var engine: TextToSpeech? = try { TextToSpeech(appContext, this) } catch (e: Exception) { null }
     private var ready = false
     private var initFailed = false
     private var initReported = false
@@ -41,6 +43,9 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
 
     var arabicAvailable: Boolean = false
         private set
+    /** اسم الصوت العربي المختار، لعرضه في الإعدادات وحدود جودته. */
+    var chosenVoiceName: String = ""
+        private set
 
     private val initTimeout = Runnable {
         if (!initReported) {
@@ -50,6 +55,7 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
             // لا تعليق: أي نطق منتظر ينتهي فورًا لتعود الواجهة لحالة جاهز
             if (pending != null) {
                 pending = null
+                SpeechGuard.markDone()
                 listener.onSpeakDone()
             }
         }
@@ -70,6 +76,7 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
             }
             if (pending != null) {
                 pending = null
+                SpeechGuard.markDone()
                 listener.onSpeakDone()
             }
             return
@@ -92,15 +99,27 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
             val r = tts.setLanguage(it)
             r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
         }
-        // صوت عربي صريح إن توفر (أوثق من لغة المحرك الافتراضية على بعض الأجهزة)
+        // أفضل صوت عربي متاح: جودة أعلى، محلي لا شبكي، ويفضَّل صوت نسائي
+        // واضح إن وجد (طلب سها: لا صوت رجل آلي غير مفهوم). إن كان صوت
+        // الجهاز نفسه آليًا فهذا حدّ المحرك، ويُذكر في الإعدادات.
         try {
-            val arabicVoice = tts.voices?.firstOrNull { it.locale.language == "ar" && !it.isNetworkConnectionRequired }
-                ?: tts.voices?.firstOrNull { it.locale.language == "ar" }
+            val arabicVoice = tts.voices
+                ?.filter { it.locale.language == "ar" }
+                ?.maxByOrNull { voiceScore(it) }
             if (arabicVoice != null) {
                 tts.voice = arabicVoice
                 arabicAvailable = true
+                chosenVoiceName = arabicVoice.name
             }
         } catch (e: Exception) { /* بعض المحركات ترمي هنا؛ اللغة المضبوطة تكفي */ }
+        try {
+            tts.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+        } catch (e: Exception) { /* تحسين اختياري */ }
         ready = true
         if (!initReported) {
             initReported = true
@@ -112,22 +131,40 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
         }
     }
 
+    /** تقييم صوت عربي: الجودة أولًا، ثم المحلي، ثم النسائي الواضح، ثم اللهجة الأقرب. */
+    internal fun voiceScore(voice: android.speech.tts.Voice): Int {
+        var score = voice.quality * 10 - voice.latency
+        if (!voice.isNetworkConnectionRequired) score += 400
+        val name = voice.name.lowercase(java.util.Locale.ROOT)
+        if ("female" in name || "-f-" in name || name.endsWith("-f")) score += 120
+        if ("male" in name && "female" !in name) score -= 60
+        score += when (voice.locale.country.uppercase(java.util.Locale.ROOT)) {
+            "SA" -> 30; "EG" -> 25; "SD" -> 25; "" -> 15; else -> 10
+        }
+        return score
+    }
+
     private fun utteranceFinished(utteranceId: String?) {
         if (utteranceId != null) activeUtterances.remove(utteranceId)
         if (activeUtterances.isEmpty()) {
+            SpeechGuard.markDone()
             abandonFocus()
             listener.onSpeakDone()
         }
     }
 
     fun speak(text: String, rate: Float, pitch: Float) {
-        val clean = text.trim()
+        SpeechGuard.markSpeaking(text.length, rate)
+        // كل رد منطوق بلهجة بيضاء قصيرة مفهومة
+        val clean = WhiteDialect.polish(text)
         if (clean.isEmpty()) {
+            SpeechGuard.markDone()
             listener.onSpeakDone()
             return
         }
         val tts = engine
         if (tts == null || initFailed) {
+            SpeechGuard.markDone()
             listener.onSpeakDone() // لا تعليق بانتظار محرك ميت
             return
         }
@@ -157,8 +194,23 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
             if (result == TextToSpeech.SUCCESS) queuedAny = true else activeUtterances.remove(id)
         }
         if (!queuedAny) {
+            SpeechGuard.markDone()
             abandonFocus()
             listener.onSpeakDone()
+        } else {
+            // مراقب نطق: محرك عالق لا يجمّد المساعد؛ بعد زمن مقدّر + هامش
+            // نعتبر النطق منتهيًا ونحرّر التركيز الصوتي.
+            val watchdogMs = (clean.length * 140L / rate.coerceIn(0.5f, 2.0f)).toLong()
+                .coerceIn(6_000L, 60_000L)
+            val ids = HashSet(activeUtterances)
+            main.postDelayed({
+                if (activeUtterances.isNotEmpty() && activeUtterances.all { it in ids }) {
+                    activeUtterances.clear()
+                    SpeechGuard.markDone()
+                    abandonFocus()
+                    listener.onSpeakDone()
+                }
+            }, watchdogMs)
         }
     }
 
@@ -190,9 +242,25 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
                 .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener { /* نطق قصير: لا نعيد الجدولة عند الفقد */ }
+                // فقد التركيز (مكالمة/مقطع جديد) يوقف نطقنا بوضوح بدل
+                // صوت يختفي ويرجع متقطعًا فوق المقطع
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) {
+                        main.post {
+                            if (activeUtterances.isNotEmpty()) {
+                                activeUtterances.clear()
+                                SpeechGuard.markDone()
+                                engine?.stop()
+                                abandonFocus()
+                                listener.onSpeakDone()
+                            }
+                        }
+                    }
+                }
                 .build()
             focusRequest = request
             am.requestAudioFocus(request)
@@ -210,6 +278,9 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
     fun stop() {
         pending = null
         activeUtterances.clear()
+        // إيقاف النطق يحرّر حارس الصدى فورًا؛ بقاؤه ٣٠ ثانية كان
+        // يبتلع المناداة التالية فتتكلم ولا يسمعها.
+        SpeechGuard.markDone()
         engine?.stop()
         abandonFocus()
     }
@@ -218,6 +289,7 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
         main.removeCallbacks(initTimeout)
         pending = null
         activeUtterances.clear()
+        SpeechGuard.markDone()
         engine?.stop()
         engine?.shutdown()
         engine = null

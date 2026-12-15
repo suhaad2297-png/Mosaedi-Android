@@ -24,6 +24,54 @@ object CommandParser {
             .map { Tok(it, LocalCommands.normalize(it).replace(" ", "")) }
             .filter { it.norm.isNotEmpty() }
 
+    /**
+     * تصحيح أخطاء تعرف صوتي متوقعة في طلب تشغيل، وحذف ذيل تعليمة
+     * «تخطي الإعلان» من نص البحث (هي تعليمة لنا لا جزء من اسم الأغنية).
+     * أمثلة من اختبار حقيقي: «برج الحوت العمر دياب وسويت خطي للإعلان»
+     * تصبح «برج الحوت عمرو دياب».
+     */
+    fun correctMediaQuery(raw: String): String {
+        val words = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.toMutableList()
+        if (words.isEmpty()) return ""
+        fun n(w: String) = LocalCommands.normalize(w)
+        // حذف ذيل تخطي الإعلان أينما ظهر (تعليمة لنا لا اسم أغنية)
+        val skipHeads = norm("تخطي", "خطي", "سكيب")
+        val skipSeconds = norm("الإعلان", "الاعلان", "للإعلان", "للاعلان", "إعلان", "اعلان")
+        var i = 0
+        while (i < words.size) {
+            if (n(words[i]) in skipHeads && i + 1 < words.size && n(words[i + 1]) in skipSeconds) {
+                var from = i
+                // احذف «وسوي/وسويت» السابقة إن وجدت
+                if (from > 0 && n(words[from - 1]) in norm("وسوي", "وسويت", "وسوّي", "سوّي", "سوي")) from--
+                repeat(words.size - from) { words.removeAt(from) }
+                break
+            }
+            i++
+        }
+        // أسماء يخطئها التعرف: «العمر/عمر دياب» ← «عمرو دياب»
+        for (j in 0 until words.size - 1) {
+            if (n(words[j]) in norm("العمر", "عمر") && n(words[j + 1]) == n1("دياب")) {
+                words[j] = "عمرو"
+            }
+            if (n(words[j]) == n1("عمرو") && n(words[j + 1]) == n1("ذياب")) {
+                words[j + 1] = "دياب"
+            }
+        }
+        return words.joinToString(" ").trim()
+    }
+
+    /** «شغل الأغنية» وحده دون اسم: إشارة لطلب سابق أو سؤال قصير، لا بحث فارغ. */
+    fun isBarePlayRequest(input: String): Boolean {
+        val toks = dropLeadingFillers(tokenize(input))
+        if (toks.isEmpty() || toks.size > 4) return false
+        if (toks.first().norm !in playTriggers) return false
+        val rest = toks.drop(1).filter { it.norm !in meWords && it.norm !in preps }
+        if (rest.isEmpty()) return true
+        return rest.all {
+            it.norm in norm("أغنية", "الأغنية", "اغنية", "الاغنية", "المقطع", "مقطع", "الفيديو", "فيديو", "السورة", "سورة")
+        }
+    }
+
     // ───────────────────────── معجم التطبيقات ─────────────────────────
 
     private val appWords: Map<String, TargetApp> = buildMap {
@@ -88,7 +136,8 @@ object CommandParser {
         "رسل", "ارسل", "أرسل", "ودي", "ودّي", "ابعت", "ابعث", "ابعتلي", "رسلي", "ارسلي"
     )
     private val openTriggers = norm("افتح", "فتح", "وديني", "ادخل", "روح", "شغل", "اشغل")
-    private val playTriggers = norm("شغل", "اشغل", "شغلي", "شغلني", "شغله", "شغلها", "اسمع", "سمعني", "ابحث", "دور")
+    // «شغف/اشغف» خطأ تعرف صوتي شائع عن «شغّل» ظهر في اختبار حقيقي
+    private val playTriggers = norm("شغل", "اشغل", "شغلي", "شغلني", "شغله", "شغلها", "شغف", "اشغف", "شغفي", "اسمع", "سمعني", "ابحث", "دور")
     private val negations = norm("ما", "لا", "مش", "مو", "مب")
 
     /** أسماء تبدأ بـ«ل/ب» أصلًا فلا نحذف أول حرف منها («كلم بلال» لا تصير «لال»). */
@@ -157,6 +206,7 @@ object CommandParser {
         val whole = norms.joinToString(" ")
 
         parseNotifications(toks, whole)?.let { return it }
+        parseOpenChat(toks, raw)?.let { return it }
         parseOpen(toks)?.let { return it }
         parsePlayIntent(toks, whole)?.let { return it }
         parseMessageIntent(toks)?.let { return it }
@@ -183,6 +233,38 @@ object CommandParser {
         if (!hit) return null
         val (app, _) = findApp(toks)
         return LocalIntent.ReadNotifications(app)
+    }
+
+
+    /**
+     * «ابحث عن Jennifer بالواتس» / «افتح محادثة جي إي إن… واتس» /
+     * «دور على جينيفر في الواتساب»: بحث وفتح محادثة فقط، لا اتصال ولا رسالة.
+     * التهجئة تبقى كما نُطقت حتى يولّد ContactResolver كل صيغها الغامضة.
+     */
+    private fun parseOpenChat(toks: List<Tok>, raw: String): LocalIntent.OpenChat? {
+        if (toks.size < 2 || toks.size > 24) return null
+        val triggers = norm("ابحث", "دور", "افتح", "روح", "وديني", "ادخل", "search", "find", "open")
+        val idx = toks.indexOfFirst { it.norm in triggers }
+        if (idx < 0 || idx > 3 || isNegated(toks, idx)) return null
+        val (app, appIdx) = findApp(toks)
+        val chatWords = norm("محادثة", "محادثه", "شات", "chat", "محادثته", "محادثتها")
+        val hasChatWord = toks.any { it.norm in chatWords }
+        val messenger = app in setOf(TargetApp.WHATSAPP, TargetApp.BOTIM, TargetApp.IMO)
+        if (!hasChatWord && !messenger) return null
+        if (app == TargetApp.YOUTUBE) return null
+        val noise = norm(
+            "عن", "على", "علي", "في", "من", "اسم", "الاسم", "بالانجليزي", "بالانجليزية",
+            "انجليزي", "english", "لي", "ليا", "محادثة", "محادثه", "شات", "chat",
+            "محادثته", "محادثتها", "شخص", "جهة", "اتصال"
+        )
+        val contactToks = toks.filterIndexed { i, t ->
+            i != idx && i !in appIdx && t.norm !in noise && t.norm !in meWords && t.norm !in preps
+        }
+        if (contactToks.isEmpty()) return null
+        // لا نخطف «افتح الواتس» وحده؛ هذا فتح تطبيق في parseOpen
+        val contact = contactToks.joinToString(" ") { it.original.trim('؟', '?', '،', ',') }.trim()
+        if (contact.length < 2) return null
+        return LocalIntent.OpenChat(contact, app)
     }
 
     private fun parseOpen(toks: List<Tok>): LocalIntent? {
@@ -226,7 +308,8 @@ object CommandParser {
         if (kind == MediaKind.SONG) {
             rest = rest.filter { it.norm !in norm("أغنية", "اغنية", "اغنيه", "الأغنية", "الاغنيه", "فيديو", "مقطع") }
         }
-        val query = rest.joinToString(" ") { it.original.trim('؟', '?', '،', ',') }.trim()
+        val rawQuery = rest.joinToString(" ") { it.original.trim('؟', '?', '،', ',') }.trim()
+        val query = correctMediaQuery(rawQuery)
         if (query.length < 2) return null
         return LocalIntent.PlayMedia(query, kind)
     }
@@ -317,7 +400,9 @@ object CommandParser {
     }
 
     private fun parseCallIntent(toks: List<Tok>): LocalIntent? {
-        if (toks.size > 10) return null
+        if (toks.size > 10 &&
+            ContactResolver.parseSpelledNameVariants(toks.joinToString(" ") { it.original }).isEmpty()
+        ) return null
         val idx = toks.indexOfFirst { it.norm in callTriggers }
         if (idx < 0 || idx > 3 || isNegated(toks, idx)) return null
         val rest = toks.drop(idx + 1)
@@ -387,6 +472,16 @@ object CommandParser {
         is LocalIntent.PlayMedia -> ActionRequest(
             type = ActionExecutor.TYPE_PLAY_MEDIA, contact = "", text = intent.query, app = TargetApp.YOUTUBE.id
         )
+        is LocalIntent.OpenChat -> intent.contact?.let { contact ->
+            ActionRequest(
+                type = when (intent.app) {
+                    TargetApp.BOTIM -> "botim_open_chat"
+                    TargetApp.IMO -> "imo_open_chat"
+                    else -> ActionExecutor.TYPE_WA_OPEN_CHAT
+                },
+                contact = contact, text = "", app = intent.app?.id ?: ""
+            )
+        }
         LocalIntent.AskTime, is LocalIntent.ReadNotifications -> null
     }
 
@@ -396,7 +491,7 @@ object CommandParser {
         val intent = parseIntent(input) as? LocalIntent.PlayMedia ?: return null
         return ActionRequest(
             type = ActionExecutor.TYPE_PLAY_MEDIA, contact = "",
-            text = LocalCommands.normalize(intent.query), app = TargetApp.YOUTUBE.id
+            text = intent.query, app = TargetApp.YOUTUBE.id
         )
     }
 

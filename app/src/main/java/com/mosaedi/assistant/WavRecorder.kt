@@ -22,7 +22,7 @@ import kotlin.math.sqrt
  * - كسب تطبيع بمئوي (percentile) لمستوى الصوت لا بالذروة وحدها، حتى لا
  *   تمنع نقرة واحدة رفعَ صوت خافت.
  * - مؤثرات AGC/إلغاء صدى/تقليل ضوضاء حيث يدعمها الجهاز.
- * - صمت الإنهاء قابل للضبط (Prefs.silenceStopMs، افتراضي 2.8 ثانية).
+ * - صمت الإنهاء قابل للضبط (Prefs.silenceStopMs، افتراضي 1.8 ثانية) ويتكيف مع مستوى صوت المتحدث.
  * كل الاستدعاءات (start/stop/cancel والـ callback) على الخيط الرئيسي.
  */
 class WavRecorder(private val callback: Callback) {
@@ -50,12 +50,23 @@ class WavRecorder(private val callback: Callback) {
     private var thread: Thread? = null
     @Volatile private var startNotified = false
     @Volatile private var silenceStopMs: Long = Prefs.DEFAULT_SILENCE_STOP_MS
+    @Volatile private var maxMs: Long = MAX_MS
+    @Volatile private var normalize = true
+    @Volatile private var preRollPcm: ShortArray? = null
 
     val isRecording: Boolean get() = thread != null
 
-    fun start(silenceStopMs: Long = Prefs.DEFAULT_SILENCE_STOP_MS) {
-        if (thread != null) return
-        this.silenceStopMs = silenceStopMs.coerceIn(1_500L, 5_000L)
+    fun start(
+        silenceStopMs: Long = Prefs.DEFAULT_SILENCE_STOP_MS, normalizeGain: Boolean = true,
+        maxMs: Long = MAX_MS, preRollPcm: ShortArray? = null
+    ) {
+        // خيط ملغي عالق في قراءة محجوبة لا يمنع تسجيلًا جديدًا للأبد؛
+        // جيله باطل ولن يسلّم نتيجة، والجديد يأخذ مكانه.
+        if (thread?.isAlive == true && !cancelled) return
+        this.silenceStopMs = silenceStopMs.coerceIn(1_200L, 5_000L)
+        this.normalize = normalizeGain
+        this.maxMs = maxMs.coerceIn(1_000L, MAX_MS)
+        this.preRollPcm = preRollPcm?.copyOf()
         stopRequested = false
         cancelled = false
         startNotified = false
@@ -100,10 +111,12 @@ class WavRecorder(private val callback: Callback) {
         }
         val cap = best
         if (cap == null || cap.dead || cap.pcm.isEmpty()) { finish(gen, null, false); return }
-        // لم يُكتشف كلام لكن في الصوت طاقة: أرسله ودع التحويل يقرر
-        val worthSending = cap.heard || cap.peak >= SEND_ANYWAY_PEAK
+        // لا إرسال ضجيج للتحويل بلا كلام واضح؛ الطاقة وحدها لا تكفي
+        val worthSending = cap.heard
         val trimmed = trimSilence(cap)
-        finish(gen, wrapWav(normalizeGain(trimmed)), worthSending)
+        // اختبار كلمة التنبيه يريد الصوت الخام كما تراه الحلقة الخلفية؛
+        // تطبيع الكسب حتى 16 ضعفًا مع قصّ ناعم قد يشوّه مطابقة المحرك.
+        finish(gen, wrapWav(if (normalize) normalizeGain(trimmed) else trimmed), worthSending)
     }
 
     /**
@@ -112,7 +125,7 @@ class WavRecorder(private val callback: Callback) {
      */
     private fun trimSilence(cap: Capture): ByteArray {
         if (!cap.heard || cap.firstVoicedChunk < 0) return cap.pcm
-        val chunkBytes = RATE / 10 * 2 // 100ms من PCM16 أحادي
+        val chunkBytes = RATE / 50 * 2 // 20ms من PCM16 أحادي
         val fromChunk = maxOf(0, cap.firstVoicedChunk - PRE_ROLL_CHUNKS)
         val toChunk = minOf(cap.chunkRms.size, cap.lastVoicedChunk + 1 + POST_ROLL_CHUNKS)
         val from = minOf(fromChunk * chunkBytes, cap.pcm.size)
@@ -149,7 +162,7 @@ class WavRecorder(private val callback: Callback) {
         }
 
         val pcm = ByteArrayOutputStream()
-        val buf = ShortArray(RATE / 10) // 100ms
+        val buf = ShortArray(RATE / 50) // 20ms: نهاية كلام أدق ولا تقاطع وقفة قصيرة
         val chunkRms = ArrayList<Double>()
         var peak = 0
         var heard = false
@@ -160,8 +173,43 @@ class WavRecorder(private val callback: Callback) {
         var dead = false
         var firstVoicedChunk = -1
         var lastVoicedChunk = -1
-        val silenceChunksToStop = (silenceStopMs / 100).toInt().coerceAtLeast(10)
+        var speechLevel = 0.0 // متوسط مستوى الكلام نفسه لكشف النهاية نسبيًا
+        var voicedChunks = 0
+        val requiredSilenceMs = SpeechEndpoint.requiredSilenceMs(silenceStopMs)
         val startMs = System.currentTimeMillis()
+        // مخزن قبل الكلام من حلقة المناداة: أول الأمر لا يضيع أثناء التحقق
+        // أو تحرير الميكروفون. يُحسب كلامه وصمته الأخير حتى لا ننتظر عبثًا
+        // إن كانت قد أكملت جملتها، ولا نقطعها إن عادت تتكلم.
+        preRollPcm?.let { pre ->
+            var i = 0
+            while (i < pre.size) {
+                val end = minOf(pre.size, i + buf.size)
+                var preSum = 0.0
+                for (j in i until end) {
+                    val v = pre[j].toInt()
+                    preSum += (v * v).toDouble()
+                    val a = if (v < 0) -v else v
+                    if (a > peak) peak = a
+                    pcm.write(v and 0xFF)
+                    pcm.write((v shr 8) and 0xFF)
+                }
+                val preRms = sqrt(preSum / (end - i))
+                chunkRms.add(preRms)
+                if (preRms > 55.0) {
+                    if (!heard) firstVoicedChunk = chunks
+                    heard = true
+                    lastVoicedChunk = chunks
+                    silentChunks = 0
+                    voicedChunks++
+                    speechLevel = if (voicedChunks == 1) preRms
+                        else speechLevel * 0.82 + preRms * 0.18
+                } else if (heard) {
+                    silentChunks++
+                }
+                chunks++
+                i = end
+            }
+        }
         try {
             rec.startRecording()
             if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) return null
@@ -195,7 +243,7 @@ class WavRecorder(private val callback: Callback) {
                     else -> floor
                 }
                 val startThreshold = maxOf(MIN_START_RMS, floor * 2.6)
-                val endThreshold = maxOf(MIN_END_RMS, floor * 1.6)
+                val endThreshold = maxOf(MIN_END_RMS, floor * 1.35)
 
                 if (chunks >= 2) {
                     val voiced = rms > startThreshold
@@ -205,19 +253,28 @@ class WavRecorder(private val callback: Callback) {
                         if (!heard) firstVoicedChunk = chunks - voicedRun.coerceAtLeast(1)
                         heard = true
                     }
-                    if (heard && rms > endThreshold) {
-                        lastVoicedChunk = chunks - 1
-                        silentChunks = 0
-                    } else if (heard) {
-                        silentChunks++
+                    if (heard) {
+                        // نهاية الكلام نسبية لمستوى صوت المتحدث نفسه: ضجيج غرفة
+                        // ثابت أو صدى لا يُبقي «جاري الاستماع» حتى الحد الأقصى،
+                        // وصوت واطٍ لا يُقطع لأن عتبته تنخفض مع مستواه.
+                        val relativeEnd = maxOf(endThreshold, speechLevel * 0.22)
+                        if (rms > relativeEnd) {
+                            lastVoicedChunk = chunks - 1
+                            silentChunks = 0
+                            voicedChunks++
+                            speechLevel = if (voicedChunks == 1) rms else speechLevel * 0.82 + rms * 0.18
+                        } else {
+                            silentChunks++
+                        }
                     }
                 }
 
                 val elapsed = System.currentTimeMillis() - startMs
                 if (elapsed > DEAD_CHECK_MS && peak < 3) { dead = true; break }
-                if (heard && silentChunks >= silenceChunksToStop) break
-                if (!heard && elapsed > NO_SPEECH_TIMEOUT_MS) break
-                if (elapsed > MAX_MS) break
+                if (SpeechEndpoint.shouldStop(
+                        heard, silentChunks * 20L, elapsed, requiredSilenceMs, maxMs
+                    )
+                ) break
             }
         } catch (e: Exception) {
             return null
@@ -307,14 +364,14 @@ class WavRecorder(private val callback: Callback) {
 
     private companion object {
         const val RATE = 16_000
-        const val CALIBRATION_CHUNKS = 3          // أول 300ms لقياس ضجيج الغرفة (والكشف يعمل أثناءها)
-        const val PRE_ROLL_CHUNKS = 4             // 400ms قبل أول كلام
-        const val POST_ROLL_CHUNKS = 3            // 300ms بعد آخر كلام
+        const val CALIBRATION_CHUNKS = 15         // أول 300ms لقياس ضجيج الغرفة (والكشف يعمل أثناءها)
+        const val PRE_ROLL_CHUNKS = 20            // 400ms قبل أول كلام
+        const val POST_ROLL_CHUNKS = 15           // 300ms بعد آخر كلام
         const val MIN_START_RMS = 55.0            // حساس جدًا: يلتقط الأصوات الواطية
-        const val MIN_END_RMS = 40.0
-        const val NO_SPEECH_TIMEOUT_MS = 15_000L
-        const val MAX_MS = 30_000L
-        const val DEAD_CHECK_MS = 1_800L          // ميكروفون صامت تمامًا بعد هذه المدة = مصدر لا يعمل
+        const val MIN_END_RMS = 32.0
+        const val NO_SPEECH_TIMEOUT_MS = 7_000L
+        const val MAX_MS = 20_000L
+        const val DEAD_CHECK_MS = 900L          // ميكروفون صامت تمامًا بعد هذه المدة = مصدر لا يعمل
         const val SEND_ANYWAY_PEAK = 250
         const val TARGET_PERCENTILE = 16_000
         const val MAX_GAIN = 16.0

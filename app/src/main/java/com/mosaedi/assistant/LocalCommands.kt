@@ -74,7 +74,7 @@ object LocalCommands {
             // «كم نسبة البطارية» / «البطارية كم» فقط، لا أي جملة تذكر البطارية
             has("بطارية") && words.size <= 5 &&
                 (has("كم", "نسبة", "شحن") || isExactly("البطارية")) -> Kind.BATTERY
-            n in timePhrases -> Kind.TIME
+            n in timePhrases || isLooseTimeQuestion(n, words) -> Kind.TIME
             n in datePhrases || isExactly("ما تاريخ اليوم", "تاريخ اليوم") -> Kind.DATE
             // تحية في بداية الكلام القصير فقط، حتى لا تُخطف رسالة تبدأ بـ«السلام» لنُرسلها
             (words.size <= 4 && (n.startsWith(normalize("مرحبا")) || n.startsWith(normalize("أهلا")) ||
@@ -85,5 +85,33 @@ object LocalCommands {
     }
 
     /** هل الكلام سؤال عن الساعة بصيغة سودانية/سعودية/مصرية؟ (للمحلّل والحوار) */
-    fun isTimeQuestion(input: String): Boolean = normalize(input) in timePhrases
+    fun isTimeQuestion(input: String): Boolean {
+        val n = normalize(input)
+        return n in timePhrases || isLooseTimeQuestion(n, n.split(" "))
+    }
+
+    /**
+     * سؤال وقت بصياغة حرة قصيرة: «كم الساعة الحين يا مساعدي»، «الساعة
+     * كم عندك»، «وش الوقت الحين»... سابقًا ما لم يطابق القائمة حرفيًا ذهب
+     * للذكاء الاصطناعي فاختلق وقتًا غلطًا. لا نخطف أوامر فيها وقت مستقبلي
+     * («رسل الساعة خمسة»، «ذكرني الساعة...») ولا جملًا طويلة.
+     */
+    internal fun isLooseTimeQuestion(n: String, words: List<String>): Boolean {
+        if (words.size > 7) return false
+        val hasTimeWord = words.any { it in setOf("الساعه", "ساعه", "الوقت", "وقت") }
+        if (!hasTimeWord) return false
+        val asks = words.any {
+            it in setOf("كم", "كام", "وش", "ايش", "شنو", "ايه", "ما", "قديش", "اديش")
+        }
+        if (!asks) return false
+        val actionWords = setOf(
+            "رسل", "ارسل", "ابعت", "اتصل", "دق", "كلم", "ذكرني", "نبهني",
+            "صحيني", "موعد", "اجتماع", "بعد", "قبل"
+        )
+        if (words.any { it in actionWords }) return false
+        // رقم ساعة صريح («الساعة خمسة كم...» نادر) لا نعتبره سؤال وقت الآن
+        val hourWords = setOf("واحده", "اتنين", "تلاته", "اربعه", "خمسه", "سته", "سبعه", "تمانيه", "تسعه", "عشره")
+        if (words.any { it in hourWords || it.all { c -> c.isDigit() } }) return false
+        return true
+    }
 }

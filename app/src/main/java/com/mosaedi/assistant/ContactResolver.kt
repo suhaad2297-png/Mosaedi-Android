@@ -81,7 +81,7 @@ object ContactResolver {
         val sb = StringBuilder()
         for (w in words) {
             when {
-                w == "زائد" || w == "plus" -> if (sb.isEmpty()) sb.append('+') else return null
+                w == "زايد" || w == "زائد" || w == "plus" -> if (sb.isEmpty()) sb.append('+') else return null
                 digitWords.containsKey(w) -> sb.append(digitWords[w])
                 w.all { it.isDigit() } -> sb.append(w)
                 else -> return null
@@ -280,13 +280,14 @@ object ContactResolver {
      * واسم واحد بأرقام مختلفة = [Resolution.MultipleNumbers] يُسأل عنه.
      */
     fun rankContacts(contacts: List<ContactChoice>, spoken: String): Resolution {
-        val spelled = parseSpelledName(spoken)
-        val query = spelled ?: spoken
+        // كل صيغ التهجئة الغامضة (جي=j/g، اي=e/i/a) تُجرَّب؛ اختيار صيغة
+        // واحدة أولًا كان يجعل «جي إي إن…» لا تصل إلى Jennifer أبدًا.
+        val queries = (parseSpelledNameVariants(spoken) + spoken).distinct()
         val scored = contacts.mapNotNull { c ->
-            var best = matchScore(c.displayName, query)
+            var best = queries.maxOfOrNull { matchScore(c.displayName, it) } ?: 0
             var via = c.displayName
             for (alias in c.aliases) {
-                val s = matchScore(alias, query)
+                val s = queries.maxOfOrNull { matchScore(alias, it) } ?: 0
                 if (s > best) { best = s; via = alias }
             }
             if (best < WEAK_MIN_SCORE) null else ScoredContact(c, best, via)
@@ -327,8 +328,120 @@ object ContactResolver {
         "q" to 'q', "كيو" to 'q', "r" to 'r', "ار" to 'r', "s" to 's', "اس" to 's',
         "t" to 't', "تي" to 't', "u" to 'u', "يو" to 'u', "v" to 'v', "في" to 'v',
         "w" to 'w', "دبليو" to 'w', "x" to 'x', "اكس" to 'x', "y" to 'y', "واي" to 'y',
-        "z" to 'z', "زد" to 'z', "زي" to 'z'
+        "z" to 'z', "زد" to 'z', "زي" to 'z',
+        "جاي" to 'j', "ايه" to 'a', "اييي" to 'e', "آي" to 'i', "إي" to 'e',
+        "إف" to 'f', "آر" to 'r', "إس" to 's', "إم" to 'm', "إن" to 'n',
+        "إل" to 'l', "إتش" to 'h', "دبليوو" to 'w',
+        "إكس" to 'x', "وايي" to 'y', "كيي" to 'k', "فيي" to 'v',
+        "اين" to 'n', "إنن" to 'n', "ايف" to 'f', "اير" to 'r',
+        "ايس" to 's', "ايم" to 'm', "ايل" to 'l', "دبل يو" to 'w',
+        "ديه" to 'd', "تيه" to 't'
     ).mapKeys { LocalCommands.normalize(it.key) }
+
+    /** أسماء حروف إنجليزية منطوقة عربيًا قد تعني أكثر من حرف؛ لا نحسمها مبكرًا. */
+    private val ambiguousEnglishLetterNames: Map<String, List<Char>> = mapOf(
+        "جي" to listOf('j', 'g'),
+        "اي" to listOf('a', 'e', 'i'),
+        "ايه" to listOf('a', 'e'),
+        "بي" to listOf('b', 'p'),
+        "سي" to listOf('c', 's'),
+        "في" to listOf('v', 'f'),
+        "زي" to listOf('z', 'g'),
+        "كي" to listOf('k', 'q'),
+        "او" to listOf('o', 'u'),
+        "يو" to listOf('u', 'y'),
+        "بيه" to listOf('b', 'p'), "سيه" to listOf('c', 's'),
+        "فيه" to listOf('v', 'f'), "كيه" to listOf('k', 'q'),
+        "جيه" to listOf('j', 'g')
+    ).mapKeys { LocalCommands.normalize(it.key) }
+
+    private fun letterOptions(tok: String): List<Char> = when {
+        tok.length == 1 && tok[0].isLetter() -> listOf(tok[0])
+        ambiguousEnglishLetterNames.containsKey(tok) -> ambiguousEnglishLetterNames.getValue(tok)
+        arabicLetterNames.containsKey(tok) -> listOf(arabicLetterNames.getValue(tok))
+        englishLetterNames.containsKey(tok) -> listOf(englishLetterNames.getValue(tok))
+        else -> emptyList()
+    }
+
+    /**
+     * كل صيغ اسم مهجّى داخل الكلام، لا التهجئة وحدها فقط: «ابحث بالواتس
+     * جي إي إن إن آي إف إي آر» و«J E N N I F E R» وتهجئة جزئية «J E N N».
+     * كلمات مسافة/واصلة تفصل الاسمين، ومكرر/دبل يكرر الحرف السابق.
+     * يلزم ٣ حروف على الأقل داخل جملة حتى لا تُبتلع كلمات عادية قصيرة.
+     */
+    fun parseSpelledNameVariants(input: String): List<String> {
+        var text = input.trim()
+        val prefixes = listOf(
+            "اسمه يتهجى", "اسمها يتهجى", "يتهجى", "التهجئة", "تهجئة",
+            "حرف حرف", "بالحروف", "الاسبيلنج", "اسبيلنج", "spelling"
+        )
+        val normWhole = LocalCommands.normalize(text)
+        for (p in prefixes) {
+            val np = LocalCommands.normalize(p)
+            if (normWhole.startsWith("$np ")) { text = normWhole.removePrefix("$np "); break }
+        }
+        val tokens = LocalCommands.normalize(text).split(" ").filter { it.isNotEmpty() }
+            .flatMap { segmentJoinedLetterNames(it) }
+        if (tokens.size < 2) return emptyList()
+        val separators = setOf("مسافه", "مسافة", "space", "سبيس", "واصله", "واصلة", "شرطه", "شرطة", "داش", "hyphen", "هايفن")
+            .map { LocalCommands.normalize(it) }.toSet()
+        val repeaters = setOf("مكرر", "مكرره", "دبل", "double", "مرتين", "مرتان").map { LocalCommands.normalize(it) }.toSet()
+        fun isRunToken(tok: String): Boolean =
+            tok in separators || tok in repeaters || tok == "و" || letterOptions(tok).isNotEmpty()
+        // أطول سلسلة حروف متصلة داخل الجملة
+        var bestStart = -1; var bestEnd = -1; var bestLetters = 0
+        var i = 0
+        while (i < tokens.size) {
+            if (!isRunToken(tokens[i])) { i++; continue }
+            var j = i; var letters = 0
+            while (j < tokens.size && isRunToken(tokens[j])) {
+                if (letterOptions(tokens[j]).isNotEmpty()) letters++
+                j++
+            }
+            if (letters > bestLetters) { bestLetters = letters; bestStart = i; bestEnd = j }
+            i = j
+        }
+        if (bestStart < 0) return emptyList()
+        val wholeIsSpelling = bestStart == 0 && bestEnd == tokens.size
+        if (bestLetters < if (wholeIsSpelling) 2 else 3) return emptyList()
+        var variants = listOf("")
+        var previousOptions: List<Char> = emptyList()
+        for (tok in tokens.subList(bestStart, bestEnd)) {
+            when {
+                tok == "و" -> Unit
+                tok in separators -> variants = variants.map { "$it " }
+                tok in repeaters -> {
+                    if (previousOptions.isEmpty()) return emptyList()
+                    variants = variants.flatMap { v -> previousOptions.map { v + it } }.distinct().take(512)
+                }
+                else -> {
+                    val options = letterOptions(tok)
+                    if (options.isEmpty()) return emptyList()
+                    previousOptions = options
+                    variants = variants.flatMap { v -> options.map { v + it } }.distinct().take(512)
+                }
+            }
+        }
+        return variants.map { it.trim().replace(Regex("\\s+"), " ") }
+            .filter { it.replace(" ", "").length >= 2 }.distinct()
+    }
+
+    /** يفك كلمة واحدة كتبها التحويل ملتصقة من أسماء حروف، إن أمكن كاملة. */
+    private fun segmentJoinedLetterNames(token: String): List<String> {
+        if (token.length < 6 || letterOptions(token).isNotEmpty()) return listOf(token)
+        val names = (englishLetterNames.keys + ambiguousEnglishLetterNames.keys)
+            .filter { it.length >= 2 }.sortedByDescending { it.length }
+        fun rec(pos: Int, parts: List<String>): List<String>? {
+            if (pos == token.length) return if (parts.size >= 3) parts else null
+            for (name in names) {
+                if (token.startsWith(name, pos)) {
+                    rec(pos + name.length, parts + name)?.let { return it }
+                }
+            }
+            return null
+        }
+        return rec(0, emptyList()) ?: listOf(token)
+    }
 
     /**
      * يفك تهجئة الاسم: «M O H A M E D» أو «م ح م د» أو «ميم حا ميم دال»
@@ -336,31 +449,8 @@ object ContactResolver {
      * المجموع أو null إن لم تكن تهجئة (كلمتان فأكثر، كلها حروف مفردة/أسماؤها).
      * كلمة «مسافة/space» تفصل بين الاسم الأول والأخير.
      */
-    fun parseSpelledName(input: String): String? {
-        var text = input.trim()
-        // مقدّمات شائعة: «اسمه يتهجى…»، «التهجئة…»، «حرف حرف…»
-        val prefixes = listOf("اسمه يتهجى", "اسمها يتهجى", "يتهجى", "التهجئة", "تهجئة", "حرف حرف", "بالحروف")
-        val normWhole = LocalCommands.normalize(text)
-        for (p in prefixes) {
-            val np = LocalCommands.normalize(p)
-            if (normWhole.startsWith("$np ")) { text = normWhole.removePrefix("$np "); break }
-        }
-        val tokens = LocalCommands.normalize(text).split(" ").filter { it.isNotEmpty() }
-        if (tokens.size < 2) return null
-        val sb = StringBuilder()
-        var letters = 0
-        for (tok in tokens) {
-            when {
-                tok == "مسافه" || tok == "مسافة" || tok == "space" -> sb.append(' ')
-                tok.length == 1 && tok[0].isLetter() -> { sb.append(tok[0]); letters++ }
-                arabicLetterNames.containsKey(tok) -> { sb.append(arabicLetterNames[tok]); letters++ }
-                englishLetterNames.containsKey(tok) -> { sb.append(englishLetterNames[tok]); letters++ }
-                else -> return null
-            }
-        }
-        val joined = sb.toString().trim().replace(Regex("\\s+"), " ")
-        return if (letters >= 2 && joined.length >= 2) joined else null
-    }
+    fun parseSpelledName(input: String): String? =
+        parseSpelledNameVariants(input).firstOrNull()
 
     // ───────────────────────── المطابقة (دوال نقية) ─────────────────────────
 
@@ -385,7 +475,8 @@ object ContactResolver {
         return merged.joinToString(" ")
     }
 
-    private fun stripAl(t: String): String = if (t.length > 3 && t.startsWith("ال")) t.substring(2) else t
+    private fun stripAl(t: String): String =
+        if (t != "الله" && t.length > 3 && t.startsWith("ال")) t.substring(2) else t
 
     private val KINSHIP: List<Set<String>> = listOf(
         setOf("امي", "ماما", "الوالده", "والدتي", "ام", "يمه", "يما", "ماميتي", "mom", "mother", "mama", "mum", "mommy"),
@@ -521,11 +612,12 @@ object ContactResolver {
     }
 
     private fun queryVariants(spoken: String): List<String> {
-        val spelled = parseSpelledName(spoken)
-        val q = nameKey(spelled ?: spoken)
+        val spelledVariants = parseSpelledNameVariants(spoken)
+        val q = nameKey(spelledVariants.firstOrNull() ?: spoken)
         val out = LinkedHashSet<String>()
-        if (q.isEmpty()) return emptyList()
-        out.add(q)
+        if (q.isEmpty() && spelledVariants.isEmpty()) return emptyList()
+        if (q.isNotEmpty()) out.add(q)
+        for (v in spelledVariants) out.add(nameKey(v))
         val toks = q.split(" ")
         val first = toks.first()
         // «بأحمد» أو «لأحمد»: احذف حرف الجر الملتصق
@@ -546,6 +638,98 @@ object ContactResolver {
         return out.toList()
     }
 
+
+    // ───────────────── تحويل صوتي عام عربي ↔ لاتيني ─────────────────
+    // القاموس أعلاه يغطي أسماء شائعة، لكن جهات اتصال سها الإنجليزية قد
+    // تكون أي اسم. التحويل العام يجعل «جينيفر» تقابل Jennifer و«سارة»
+    // تقابل Sarah حتى لو لم يكونا في القاموس، والعكس لتلميح التعرف.
+
+    private val AR_TO_LAT = mapOf(
+        'ا' to "a", 'ب' to "b", 'ت' to "t", 'ث' to "th", 'ج' to "j", 'ح' to "h",
+        'خ' to "kh", 'د' to "d", 'ذ' to "z", 'ر' to "r", 'ز' to "z", 'س' to "s",
+        'ش' to "sh", 'ص' to "s", 'ض' to "d", 'ط' to "t", 'ظ' to "z", 'ع' to "a",
+        'غ' to "gh", 'ف' to "f", 'ق' to "q", 'ك' to "k", 'ل' to "l", 'م' to "m",
+        'ن' to "n", 'ه' to "h", 'و' to "w", 'ي' to "y"
+    )
+
+    /** «جينيفر» → "jynyfr" تقريبًا؛ للمطابقة لا للعرض. */
+    internal fun arabicToLatin(word: String): String {
+        val w = key(word).replace(" ", "")
+        if (w.isEmpty() || w.any { it in 'a'..'z' }) return ""
+        val sb = StringBuilder()
+        var i = 0
+        while (i < w.length) {
+            val ch = w[i]
+            val next = w.getOrNull(i + 1)
+            when {
+                // مدّات: «اي» = i طويلة، «او» = o، «يا» بداية = ya
+                ch == 'ا' && next == 'ي' -> { sb.append("i"); i += 2 }
+                ch == 'ا' && next == 'و' -> { sb.append("o"); i += 2 }
+                ch == 'ي' && next == 'ا' && i == 0 -> { sb.append("ya"); i += 2 }
+                ch == 'و' && i > 0 -> { sb.append("o"); i++ }
+                ch == 'ي' && i > 0 -> { sb.append("i"); i++ }
+                ch == 'ة' || ch == 'ه' && i == w.length - 1 -> { sb.append("a"); i++ }
+                else -> { sb.append(AR_TO_LAT[ch] ?: ""); i++ }
+            }
+        }
+        return sb.toString()
+    }
+
+    private val LAT_DIGRAPHS = listOf(
+        "tch" to "تش", "sch" to "ش", "sh" to "ش", "ch" to "تش", "th" to "ث",
+        "ph" to "ف", "kh" to "خ", "gh" to "غ", "ck" to "ك", "qu" to "كو",
+        "ee" to "ي", "ea" to "ي", "oo" to "و", "ou" to "او", "ow" to "او",
+        "ai" to "اي", "ay" to "اي", "ey" to "ي", "ie" to "ي", "ei" to "اي"
+    )
+    private val LAT_TO_AR = mapOf(
+        'a' to "ا", 'b' to "ب", 'c' to "ك", 'd' to "د", 'e' to "ي", 'f' to "ف",
+        'g' to "ج", 'h' to "ه", 'i' to "ي", 'j' to "ج", 'k' to "ك", 'l' to "ل",
+        'm' to "م", 'n' to "ن", 'o' to "و", 'p' to "ب", 'q' to "ك", 'r' to "ر",
+        's' to "س", 't' to "ت", 'u' to "و", 'v' to "ف", 'w' to "و", 'x' to "كس",
+        'y' to "ي", 'z' to "ز"
+    )
+
+    /** "Jennifer" → «جينيفر» تقريبًا؛ لتلميح التعرف على الكلام وللمطابقة. */
+    internal fun latinToArabic(word: String): String {
+        val w = word.lowercase(Locale.ROOT).filter { it in 'a'..'z' }
+        if (w.isEmpty()) return ""
+        val sb = StringBuilder()
+        var i = 0
+        while (i < w.length) {
+            // e صامتة في النهاية (Kate, George جزئيًا)
+            if (w[i] == 'e' && i == w.length - 1 && w.length > 2) { i++; continue }
+            val tri = w.substring(i, minOf(i + 3, w.length))
+            val bi = w.substring(i, minOf(i + 2, w.length))
+            val dg = LAT_DIGRAPHS.firstOrNull { tri.startsWith(it.first) || bi == it.first }
+            if (dg != null && (bi == dg.first || tri.startsWith(dg.first))) {
+                sb.append(dg.second); i += dg.first.length; continue
+            }
+            // c قبل e/i/y تنطق س
+            if (w[i] == 'c' && w.getOrNull(i + 1) in listOf('e', 'i', 'y')) {
+                sb.append("س"); i++; continue
+            }
+            // g قبل e/i/y غالبًا ج
+            sb.append(LAT_TO_AR[w[i]] ?: "")
+            i++
+        }
+        return sb.toString()
+    }
+
+    /** صيغ نطق إضافية لاسم: تحويل كل كلمة للاتيني أو العربي حسب لغتها. */
+    internal fun transliterationVariants(name: String): List<String> {
+        val toks = nameKey(name).split(" ").filter { it.isNotEmpty() }
+        if (toks.isEmpty()) return emptyList()
+        val converted = toks.map { tok ->
+            when {
+                tok.any { it in 'a'..'z' } -> latinToArabic(tok)
+                else -> arabicToLatin(tok)
+            }
+        }
+        if (converted.any { it.isBlank() }) return emptyList()
+        val joined = converted.joinToString(" ")
+        return if (joined == nameKey(name)) emptyList() else listOf(joined)
+    }
+
     /** درجة تطابق اسم جهة الاتصال مع ما نطقه المستخدم: 0 (لا تطابق) إلى 100 (تطابق تام). */
     fun matchScore(contactName: String, spoken: String): Int {
         val name = nameKey(contactName)
@@ -563,6 +747,20 @@ object ContactResolver {
                 for (q in variants) best = maxOf(best, scoreOne(altName, q))
             }
         }
+        // تحويل صوتي عام: اسم إنجليزي منطوق عربيًا أو العكس، خارج القاموس
+        for (altName in transliterationVariants(name)) {
+            for (q in variants) best = maxOf(best, scoreOne(altName, q))
+            for (q in variants) {
+                for (altQ in transliterationVariants(q)) {
+                    best = maxOf(best, scoreOne(altName, altQ))
+                }
+            }
+        }
+        for (q in variants) {
+            for (altQ in transliterationVariants(q)) {
+                best = maxOf(best, scoreOne(name, altQ))
+            }
+        }
         return best
     }
 
@@ -573,8 +771,15 @@ object ContactResolver {
         val nn = nT.joinToString(" ")
         val qq = qT.joinToString(" ")
         if (nn == qq) return 100
+        val compactName = nn.replace(" ", "")
+        val compactQuery = qq.replace(" ", "")
+        if (compactQuery.length >= 3 && compactName == compactQuery) return 100
         if (nn.startsWith("$qq ")) return 90
         if (qT.all { it in nT }) return 85
+        // تهجئة جزئية: «JENN» بداية Jennifer، أو اسم كامل بمسافة/واصلة
+        // منطوق ملتصقًا. درجة قوية لكن دون التطابق التام حتى يُسأل عند تعدد.
+        if (compactQuery.length >= 3 && compactName.startsWith(compactQuery)) return if (compactQuery.length >= 4) 78 else 68
+        if (compactName.length >= 3 && compactQuery.startsWith(compactName)) return 62
         if (qq.length >= 3 && nn.contains(qq)) return 70
         val whole = similarity(nn, qq)
         val tokenBest = if (qT.size == 1) nT.maxOf { similarity(it, qq) } else 0.0
@@ -667,12 +872,33 @@ object ContactResolver {
         } ?: return emptyList()
         val out = ArrayList<String>()
         cursor.use { c ->
-            while (c.moveToNext() && out.size < limit) {
+            while (c.moveToNext() && out.size < maxOf(limit, 200)) {
                 val n = c.getString(0).orEmpty().filter { it.isLetter() || it == ' ' }.trim()
-                if (n.length in 2..24 && n.any { it.isLetter() }) out.add(n)
+                if (n.length in 2..24 && n.any { it.isLetter() } && n !in out) out.add(n)
             }
         }
-        return out
+        // الأسماء اللاتينية أولًا: هي التي يفشل التحويل فيها، وكانت تضيع
+        // خلف أسماء عربية كثيرة الاتصال ثم يقتطعها حد التلميح.
+        return out.sortedByDescending { n -> n.any { it in 'a'..'z' || it in 'A'..'Z' } }
+            .take(limit)
+    }
+
+    /**
+     * أسماء جهات الاتصال مع نطقها العربي إن كانت إنجليزية، لتلميح التعرف
+     * على الكلام: «Jennifer، جينيفر». التعرف العربي يكتب ما يسمعه عربيًا
+     * غالبًا، فالتلميح بالنطق العربي يرفع فهم الأسماء الإنجليزية كثيرًا.
+     * لا تُسجَّل هذه الأسماء في سجلات التشخيص.
+     */
+    fun sampleNamesWithPronunciation(context: Context, limit: Int = 25): List<String> {
+        val names = sampleNames(context, limit)
+        val out = LinkedHashSet<String>()
+        for (n in names) {
+            out.add(n)
+            if (n.any { it in 'a'..'z' || it in 'A'..'Z' }) {
+                for (alt in transliterationVariants(n)) out.add(alt)
+            }
+        }
+        return out.toList()
     }
 
     private fun similarity(a: String, b: String): Double {
@@ -685,6 +911,24 @@ object ContactResolver {
             d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
         }
         return 1.0 - d[a.length][b.length].toDouble() / maxOf(a.length, b.length)
+    }
+
+    /**
+     * تلميح تحويل ضمن حد الخادم الحالي (٣٠٠ حرف): أسماء جهات الاتصال
+     * ونطقها أولًا، ثم أوامر قصيرة. سابقًا كانت الأوامر أولًا فاقتُطع
+     * معظم الأسماء قبل أن تصل Whisper أصلًا.
+     */
+    fun sttHint(namesWithPronunciation: List<String>): String {
+        val commands = "دق لي، رسل واتس، افتح البوتيم، هسي الساعة كم، شغل أغنية، تخطي الإعلان، اقرأ الشاشة"
+        val out = StringBuilder()
+        for (name in namesWithPronunciation) {
+            val add = if (out.isEmpty()) name else "، $name"
+            if (out.length + add.length > 205) break
+            out.append(add)
+        }
+        if (out.isNotEmpty()) out.append("، ")
+        out.append(commands)
+        return out.toString().take(290)
     }
 
     /** يبحث عن صف بيانات واتساب (مكالمة صوتية) لجهة اتصال معيّنة. */

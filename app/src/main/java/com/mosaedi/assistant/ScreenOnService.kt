@@ -50,9 +50,10 @@ import androidx.core.content.ContextCompat
  *   fullScreenIntentAllowed/batteryExempt/accessibilityEnabled/
  *   notificationListenerEnabled/manufacturerGuidance/criticalSetupMissing
  */
-class ScreenOnService : Service() {
+class ScreenOnService : Service(), BackgroundAssistant.Host {
 
     private var receiver: BroadcastReceiver? = null
+    private var assistant: BackgroundAssistant? = null
     @Volatile private var micForeground = false
     @Volatile private var temporaryForMic = false
 
@@ -73,13 +74,38 @@ class ScreenOnService : Service() {
         running = true
         // مستقبِل ديناميكي غير مصدّر: بثوث النظام (USER_PRESENT/SCREEN_ON/OFF)
         // تصل إليه رغم عدم التصدير، ولا يستطيع تطبيق آخر إرسالها إليه.
-        ContextCompat.registerReceiver(this, r, screenFilter(), ContextCompat.RECEIVER_NOT_EXPORTED)
-        installNotificationListener(this)
-        DebugLog.add(this, "service", "بدأت خدمة مراقبة فتح القفل")
+        // على Android 12 فأقل (مثل EMUI 12) يشترط ContextCompat تعريف إذن
+        // DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION في المانيفست ويرمي
+        // RuntimeException إن غاب؛ فشل التسجيل لا يجوز أن يُسقط التطبيق كله.
+        try {
+            ContextCompat.registerReceiver(this, r, screenFilter(), ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (e: Exception) {
+            receiver = null
+            DebugLog.add(this, "service", "فشل تسجيل مستقبل الشاشة: ${e.javaClass.simpleName} ${e.message?.take(80)}")
+        }
+        try { installNotificationListener(this) } catch (e: Exception) { /* إعلان الإشعارات اختياري */ }
+        assistant = BackgroundAssistant(this, this)
+        instance = this
+        // تنشيط خلفي: انتظار كلمة التنبيه «مساعدي» دون فتح واجهة
+        assistant?.activate("service-create")
+        DebugLog.add(this, "service", "بدأت خدمة المساعد الخلفي وكلمة التنبيه")
+    }
+
+    override fun onMicActive(active: Boolean, listeningForWake: Boolean) {
+        micForeground = active
+        if (active) startForegroundCompat(mic = true)
+        else if (Prefs(this).autoStart) startForegroundCompat(mic = false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_STOP_WAKE -> {
+                assistant?.stopWakeListening()
+                startForegroundCompat(mic = false)
+            }
+            ACTION_ACTIVATE -> assistant?.activate("activate")
+            ACTION_PAUSE_WAKE -> assistant?.pauseWakeLoop()
+            ACTION_RESUME_WAKE -> assistant?.resumeWakeLoop("resume")
             ACTION_STOP_AUTO -> {
                 Prefs(this).autoStart = false
                 DebugLog.add(this, "service", "أُوقف الفتح التلقائي من إشعار الخدمة")
@@ -87,7 +113,7 @@ class ScreenOnService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_TRIGGER_NOW -> trigger(this, force = true)
+            ACTION_TRIGGER_NOW -> assistant?.beginCommandSession("notification")
             ACTION_MIC_START -> {
                 temporaryForMic = !Prefs(this).autoStart
                 if (micGranted(this)) {
@@ -105,11 +131,15 @@ class ScreenOnService : Service() {
                 startForegroundCompat(mic = false)
             }
             else -> {
-                // إعادة ضمان: كل بدء (إقلاع/فتح تطبيق/onResume) يجدد الإشعار الأمامي
+                // إعادة ضمان: كل بدء (إقلاع/فتح تطبيق/onResume/بعد تسجيل
+                // العيّنات) يعيد التنشيط وتحميل العيّنات، لا تجديد الإشعار فقط.
+                // غياب هذا كان سببًا مرجحًا لصمت كلمة التنبيه: حلقة تعمل
+                // بقائمة عيّنات فارغة من لحظة إنشاء الخدمة.
                 if (!Prefs(this).autoStart && !micForeground) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                assistant?.activate("start-command")
                 startForegroundCompat(mic = micForeground)
             }
         }
@@ -128,6 +158,9 @@ class ScreenOnService : Service() {
     }
 
     override fun onDestroy() {
+        assistant?.shutdown()
+        assistant = null
+        if (instance === this) instance = null
         running = false
         receiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { /* تجاهل */ } }
         receiver = null
@@ -136,7 +169,17 @@ class ScreenOnService : Service() {
     }
 
     private fun startForegroundCompat(mic: Boolean) {
-        val notification = buildOngoingNotification(mic)
+        // بناء الإشعار نفسه قد يفشل (موارد/شركة مصنعة)؛ إن لم يُستدعَ
+        // startForeground بعد startForegroundService يقتل النظام العملية،
+        // لذا إشعار احتياطي بسيط بأيقونة نظام عند أي فشل.
+        val notification = try { buildOngoingNotification(mic) } catch (e: Exception) {
+            DebugLog.add(this, "service", "فشل بناء إشعار الخدمة: ${e.javaClass.simpleName}")
+            NotificationCompat.Builder(this, CH_ONGOING)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("مساعدي")
+                .setOngoing(true)
+                .build()
+        }
         try {
             when {
                 Build.VERSION.SDK_INT >= 34 -> {
@@ -170,25 +213,45 @@ class ScreenOnService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopPi = PendingIntent.getService(
-            this, 4, Intent(this, ScreenOnService::class.java).setAction(ACTION_STOP_AUTO),
+            this, 4, Intent(this, ScreenOnService::class.java).setAction(ACTION_STOP_WAKE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        // إشعار صادق: لا «الميكروفون يعمل» إن نقص إذن أو عيّنات أو ماتت الحلقة
+        val prefs = Prefs(this)
+        val wakeReady = mic && prefs.wakeWordEnabled && micGranted(this) &&
+            BackgroundAssistant.Diagnostics.engineReady()
+        val title: String
+        val text: String
+        when {
+            wakeReady -> {
+                title = "الميكروفون يعمل — نادِ «${prefs.assistantName}» في أي وقت"
+                text = "يستمع لكلمة التنبيه؛ أي صوت مرشح يُتحقق منه بصمت قبل أي رد."
+            }
+            !prefs.wakeWordEnabled -> {
+                title = getString(R.string.screenon_ongoing_title, prefs.assistantName)
+                text = "كلمة التنبيه متوقفة. اضغط «استمع الآن» أو شغّلها من الإعدادات."
+            }
+            !micGranted(this) -> {
+                title = "كلمة التنبيه لا تعمل: ينقص إذن الميكروفون"
+                text = "افتح مساعدي ← الإعدادات ← معالج إعداد الخلفية وامنح إذن الميكروفون."
+            }
+            else -> {
+                title = "كلمة التنبيه متوقفة الآن"
+                text = BackgroundAssistant.Diagnostics.verdict(this) +
+                    " اضغط «استمع الآن» للمناداة الفورية."
+            }
+        }
         return NotificationCompat.Builder(this, CH_ONGOING)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(
-                if (mic) "الميكروفون يعمل الآن — ${Prefs(this).assistantName} يستمع"
-                else getString(R.string.screenon_ongoing_title, Prefs(this).assistantName)
-            )
-            .setContentText(
-                if (mic) "اضغط «إيقاف» في التطبيق لإنهاء الاستماع."
-                else getString(R.string.screenon_ongoing_text)
-            )
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openPi)
             .addAction(R.drawable.ic_mic, "استمع الآن", listenPi)
-            .addAction(R.drawable.ic_stop, "إيقاف الفتح التلقائي", stopPi)
+            .addAction(R.drawable.ic_stop, "إيقاف كلمة التنبيه", stopPi)
             .build()
     }
 
@@ -204,6 +267,13 @@ class ScreenOnService : Service() {
         const val ACTION_TRIGGER_NOW = "com.mosaedi.assistant.action.TRIGGER_NOW"
         const val ACTION_MIC_START = "com.mosaedi.assistant.action.MIC_START"
         const val ACTION_MIC_STOP = "com.mosaedi.assistant.action.MIC_STOP"
+        const val ACTION_STOP_WAKE = "com.mosaedi.assistant.action.STOP_WAKE"
+        const val ACTION_ACTIVATE = "com.mosaedi.assistant.action.ACTIVATE"
+        const val ACTION_PAUSE_WAKE = "com.mosaedi.assistant.action.PAUSE_WAKE"
+        const val ACTION_RESUME_WAKE = "com.mosaedi.assistant.action.RESUME_WAKE"
+
+        @Volatile var instance: ScreenOnService? = null
+            private set
 
         @Volatile var running = false
             private set
@@ -236,16 +306,19 @@ class ScreenOnService : Service() {
             lastEventName = action ?: ""
             DebugLog.add(context, "screen", action ?: "?")
             when (action) {
-                Intent.ACTION_USER_PRESENT -> trigger(context)
+                // فتح القفل ينشّط البرنامج في الخلفية وينتظر كلمة التنبيه،
+                // دون فتح واجهة التطبيق كل مرة (طلب سها الصريح)
+                Intent.ACTION_USER_PRESENT -> activateBackground(context, "unlock")
                 Intent.ACTION_SCREEN_OFF -> {
-                    // قفل جديد = فتح قادم مشروع؛ لا يمنعه منع التكرار
                     lastTriggerAt = 0L
                     cancelPrompt(context)
+                    instance?.assistant?.onScreenLocked()
                 }
-                // أجهزة بلا قفل أو بقفل «تمرير» قد لا ترسل USER_PRESENT
                 Intent.ACTION_SCREEN_ON -> {
                     val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-                    if (km != null && !km.isKeyguardLocked) trigger(context)
+                    if (km != null && !km.isKeyguardLocked) {
+                        activateBackground(context, "screen-on")
+                    }
                 }
             }
         }
@@ -255,88 +328,41 @@ class ScreenOnService : Service() {
          * يجرب الطرق المتاحة، ثم بعد مهلة يتحقق أن MainActivity ظهرت،
          * وإن لم تظهر يصعّد بإشعار (ملء شاشة إن كان مسموحًا) ويسجل السبب.
          */
-        fun trigger(context: Context, force: Boolean = false) {
+        /** تنشيط خلفي عند فتح القفل: كلمة تنبيه جاهزة، بلا واجهة وبلا ترحيب. */
+        fun activateBackground(context: Context, reason: String) {
+            val prefs = Prefs(context)
+            if (!prefs.autoStart) return
+            val now = System.currentTimeMillis()
+            if (now - lastTriggerAt < 1_500) return
+            lastTriggerAt = now
+            AiClient.warmUp(prefs.backendUrl, prefs.appToken, prefs.deviceId)
+            if (instance == null) start(context)
+            instance?.assistant?.activate(reason)
+            lastLaunchResult = "نشط في الخلفية"
+            DebugLog.add(context, "trigger", "تنشيط خلفي ($reason) دون فتح واجهة")
+        }
+
+        /**
+         * مناداة صريحة (بلاطة/زرا صوت/إشعار): جلسة أمر صوتية في الخلفية
+         * ترد «نعم، تفضّل» وتستمع، دون فتح واجهة التطبيق.
+         */
+        fun trigger(context: Context, force: Boolean = false, source: String = "trigger") {
             val prefs = Prefs(context)
             if (!force && !prefs.autoStart) return
-            val now = System.currentTimeMillis()
-            if (now - lastTriggerAt < 3_000) return
             if (Net.isInCall(context)) {
                 DebugLog.add(context, "trigger", "تُخطّي: مكالمة جارية")
-                lastLaunchResult = "مكالمة جارية"
                 return
             }
-            lastTriggerAt = now
-            val overlay = overlayGranted(context)
-            val fsi = fullScreenIntentAllowed(context)
-            val a11y = MosaediAccessibilityService.instance
-            DebugLog.add(
-                context, "trigger",
-                "فتح المساعد force=$force overlay=$overlay fsi=$fsi a11y=${a11y != null} mic=${micGranted(context)} notif=${notificationsGranted(context)}"
-            )
-
-            // رمز جلسة داخلي أحادي الاستعمال: بدونه لا تستمع MainActivity تلقائيًا
-            val token = prefs.issueListenToken()
-            val intent = Intent(context, MainActivity::class.java)
-                .addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                        or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-                .putExtra(MainActivity.EXTRA_AUTO_LISTEN, true)
-                .putExtra(MainActivity.EXTRA_SESSION_TOKEN, token)
-
-            // إشعار احتياطي دائمًا (يُلغى عند ظهور الواجهة)؛ ملء شاشة فقط إن سمح النظام
-            postPrompt(context, intent, fsi)
-
-            var attempted = false
-            // 1) إذن الظهور فوق التطبيقات = استثناء BAL: الفتح المباشر أوثق طريق
-            if (overlay) {
-                attempted = true
-                try {
-                    context.startActivity(intent)
-                    DebugLog.add(context, "trigger", "محاولة فتح مباشر (overlay)")
-                } catch (e: Exception) {
-                    DebugLog.add(context, "trigger", "فشل الفتح المباشر: ${e.javaClass.simpleName}")
-                }
-                // نافذة overlay صغيرة كتعزيز إضافي على أجهزة تتشدد في BAL
-                launchWithOverlayWindow(context, intent)
+            if (instance == null) {
+                start(context)
+                // الخدمة تحتاج لحظة للبدء؛ أعد المحاولة بعدها
+                Handler(Looper.getMainLooper()).postDelayed({
+                    instance?.assistant?.beginCommandSession(source)
+                }, 700)
+            } else {
+                instance?.assistant?.beginCommandSession(source)
             }
-            // 2) عبر خدمة الوصول إن كانت متصلة (استثناء BAL آخر)
-            if (a11y != null) {
-                attempted = true
-                try {
-                    a11y.startActivity(intent)
-                    DebugLog.add(context, "trigger", "محاولة فتح عبر خدمة الوصول")
-                } catch (e: Exception) {
-                    DebugLog.add(context, "trigger", "فشل فتح خدمة الوصول: ${e.javaClass.simpleName}")
-                }
-            }
-            if (!attempted) {
-                DebugLog.add(context, "trigger", "لا overlay ولا خدمة وصول: الاعتماد على إشعار ملء الشاشة/الضغط")
-            }
-
-            // 3) تحقق ثم تصعيد — لا نجاح مبكر
-            val appContext = context.applicationContext
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (isMainForegroundRecently()) {
-                    lastLaunchResult = "نجح"
-                    cancelPrompt(appContext)
-                    DebugLog.add(appContext, "trigger", "تأكد ظهور الواجهة")
-                } else {
-                    lastLaunchResult = when {
-                        !notificationsGranted(appContext) -> "إذن الإشعارات غير ممنوح"
-                        !overlay && a11y == null && !fsi -> "ينقص الظهور فوق التطبيقات أو ملء الشاشة أو خدمة الوصول"
-                        else -> "منع النظام الفتح من الخلفية"
-                    }
-                    DebugLog.add(appContext, "trigger", "لم تظهر الواجهة: $lastLaunchResult")
-                    // تصعيد: أعد الإشعار بملء شاشة إن أمكن (رمز جديد لأن السابق قد يُستهلك)
-                    val retryToken = Prefs(appContext).issueListenToken()
-                    val retryIntent = Intent(appContext, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                        .putExtra(MainActivity.EXTRA_AUTO_LISTEN, true)
-                        .putExtra(MainActivity.EXTRA_SESSION_TOKEN, retryToken)
-                    postPrompt(appContext, retryIntent, fullScreenIntentAllowed(appContext))
-                }
-            }, 1_400)
+            lastLaunchResult = "جلسة صوتية خلفية"
         }
 
         private fun launchWithOverlayWindow(context: Context, intent: Intent) {
@@ -358,6 +384,29 @@ class ScreenOnService : Service() {
                 h.postDelayed({ try { wm.removeView(view) } catch (e: Exception) { /* تجاهل */ } }, 2_500)
             } catch (e: Exception) {
                 DebugLog.add(context, "trigger", "فشل نافذة overlay: ${e.javaClass.simpleName}")
+            }
+        }
+
+        @Volatile private var serviceTts: android.speech.tts.TextToSpeech? = null
+
+        /** نطق قصير من الخدمة عند تعذر فتح الواجهة، حتى لا يكون الفشل صامتًا لكفيف. */
+        private fun speakFromService(context: Context, text: String) {
+            try {
+                val existing = serviceTts
+                if (existing != null) {
+                    existing.language = java.util.Locale("ar")
+                    existing.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "mosaedi-service")
+                    return
+                }
+                serviceTts = android.speech.tts.TextToSpeech(context.applicationContext) { status ->
+                    val e = serviceTts
+                    if (status == android.speech.tts.TextToSpeech.SUCCESS && e != null) {
+                        e.language = java.util.Locale("ar")
+                        e.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "mosaedi-service")
+                    }
+                }
+            } catch (e: Exception) {
+                DebugLog.add(context, "trigger", "تعذر النطق من الخدمة: ${e.javaClass.simpleName}")
             }
         }
 
@@ -422,26 +471,11 @@ class ScreenOnService : Service() {
                 DebugLog.add(context, "notif", "تُخطّي إعلان أثناء مكالمة")
                 return
             }
+            if (instance?.assistant?.announce(clean) == true) return
             if (MainActivity.announceNotification(clean)) return
-            createChannels(context)
-            val pi = PendingIntent.getActivity(
-                context, 5, Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val n = NotificationCompat.Builder(context, CH_ANNOUNCE)
-                .setSmallIcon(R.drawable.ic_mic)
-                .setContentTitle(Prefs(context).assistantName)
-                .setContentText(clean)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(clean))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setAutoCancel(true)
-                .setContentIntent(pi)
-                .build()
-            try {
-                context.getSystemService(NotificationManager::class.java).notify(ID_ANNOUNCE, n)
-            } catch (e: SecurityException) { /* إذن الإشعارات غير ممنوح */ }
+            // لا إشعار إضافي ولا صوت ولا جلسة دون مناداة بالاسم؛ الرسالة
+            // محفوظة وتُقرأ عند مناداتها وطلب القراءة فقط.
+            DebugLog.add(context, "notif", "إشعار وارد بانتظار مناداة وطلب قراءة")
         }
 
         private fun createChannels(context: Context) {
@@ -473,6 +507,17 @@ class ScreenOnService : Service() {
         fun ensureRunning(context: Context): Boolean {
             if (!Prefs(context).autoStart) return false
             return start(context)
+        }
+
+        /** إيقاف مؤقت لحلقة الكشف أثناء تسجيل العيّنات/اختبارها في الإعدادات. */
+        fun pauseWake(context: Context) {
+            instance?.assistant?.pauseWakeLoop()
+        }
+
+        /** استئناف الكشف بعد التسجيل/الاختبار مع تحميل العيّنات الجديدة. */
+        fun resumeWake(context: Context) {
+            if (instance == null) start(context)
+            instance?.assistant?.resumeWakeLoop("settings")
         }
 
         fun stop(context: Context) {
@@ -539,10 +584,16 @@ class ScreenOnService : Service() {
             val missing = ArrayList<String>()
             if (!micGranted(context)) missing.add("إذن الميكروفون")
             if (!notificationsGranted(context)) missing.add("إذن الإشعارات")
-            if (!overlayGranted(context) && !fullScreenIntentAllowed(context) &&
-                MosaediAccessibilityService.instance == null
-            ) missing.add("الظهور فوق التطبيقات أو تنبيه ملء الشاشة أو خدمة الوصول")
+            val prefs = Prefs(context)
+            if (!accessibilityEnabled(context)) missing.add("خدمة إمكانية الوصول")
             if (!batteryExempt(context)) missing.add("استثناء البطارية")
+            val m = Build.MANUFACTURER.lowercase()
+            val strictOem = listOf("huawei", "honor", "xiaomi", "redmi", "poco", "oppo", "realme", "vivo", "samsung")
+                .any { m.contains(it) }
+            if (strictOem && !prefs.manufacturerAutostartConfirmed) {
+                missing.add("تأكيد ضبط تشغيل التطبيق عند الشركة المصنعة")
+            }
+            BackgroundAssistant.Diagnostics.wakeMissingReason(context)?.let { missing.add(it) }
             return missing
         }
 

@@ -46,7 +46,7 @@ enum class MessengerApp(val displayName: String, val packages: Set<String>) {
     BOTIM("بوتيم", setOf("im.thebot.messenger"))
 }
 
-enum class A11yTaskKind { SEND_MESSAGE, VOICE_CALL, PLAY_YOUTUBE }
+enum class A11yTaskKind { SEND_MESSAGE, VOICE_CALL, PLAY_YOUTUBE, OPEN_CHAT }
 
 /**
  * مهمة واحدة مؤكَّدة من المستخدم تنفذها خدمة الوصول داخل تطبيق آخر.
@@ -154,9 +154,31 @@ object TitleMatching {
         return setOf(s, noTrailingH).filter { it.length >= 2 }.toSet()
     }
 
-    private fun tokenMatches(a: String, b: String): Boolean {
-        if (a == b || stripAl(a) == stripAl(b)) return true
-        return skeletonVariants(a).intersect(skeletonVariants(b)).isNotEmpty()
+    private fun tokenMatches(a: String, b: String): Boolean = tokenMatchScore(a, b) > 0.0
+
+    /**
+     * قوة مطابقة كلمة: 1 تامة/هيكلية، 0.8 خطأ حرف واحد (تعرف صوتي:
+     * «العمر» بدل «عمرو»، «شغف» بدل «شغل»)، 0 لا مطابقة.
+     */
+    fun tokenMatchScore(a: String, b: String): Double {
+        val x = stripAl(a); val y = stripAl(b)
+        if (x == y) return 1.0
+        if (skeletonVariants(x).intersect(skeletonVariants(y)).isNotEmpty()) return 1.0
+        if (x.length >= 3 && y.length >= 3 && editDistanceAtMostOne(x, y)) return 0.8
+        return 0.0
+    }
+
+    private fun editDistanceAtMostOne(a: String, b: String): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > 1) return false
+        var i = 0; var j = 0; var edits = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) { i++; j++ } else {
+                if (++edits > 1) return false
+                if (a.length > b.length) i++ else if (b.length > a.length) j++ else { i++; j++ }
+            }
+        }
+        if (i < a.length || j < b.length) edits++
+        return edits <= 1
     }
 
     /**
@@ -211,8 +233,8 @@ object TitleMatching {
         if (q.isEmpty()) return 0.0
         val c = tokens(candidate)
         if (c.isEmpty()) return 0.0
-        val hits = q.count { qt -> c.any { tokenMatches(it, qt) } }
-        return hits.toDouble() / q.size
+        val score = q.sumOf { qt -> c.maxOfOrNull { tokenMatchScore(it, qt) } ?: 0.0 }
+        return score / q.size
     }
 
     fun queryMatches(query: String, candidate: String): Boolean {
@@ -239,8 +261,16 @@ object YoutubePick {
      * فهرس أفضل نتيجة مطابقة لعنوان الطلب وليست إعلانًا، أو -1 إن لم توجد.
      * عند التعادل تُختار الأعلى على الشاشة. طلب فارغ (مسار قديم فقط) يختار أول غير إعلان.
      */
+    /** اقتراح تصحيح البحث («هل تقصد…») ليس نتيجة؛ نقره يعيد تحميل النتائج ويعلق المهمة. */
+    fun isSuggestionLabel(label: String): Boolean {
+        val n = TitleMatching.normalizeName(label)
+        return n.contains("هل تقصد") || n.contains("did you mean") || n.startsWith("نتائج البحث عن")
+    }
+
     fun pickIndex(query: String, candidates: List<Candidate>): Int {
-        val usable = candidates.withIndex().filter { !it.value.isAd && !isAdLabel(it.value.label) }
+        val usable = candidates.withIndex().filter {
+            !it.value.isAd && !isAdLabel(it.value.label) && !isSuggestionLabel(it.value.label)
+        }
         if (usable.isEmpty()) return -1
         if (query.isBlank()) return usable.minByOrNull { it.value.top }?.index ?: -1
         val matching = usable.filter { TitleMatching.queryMatches(query, it.value.label) }
@@ -277,6 +307,8 @@ class MosaediAccessibilityService : AccessibilityService() {
     private var callClickedAt = 0L
     private var ytScrolls = 0
     private var ytStartedAt = 0L
+    private var ytLastScrollAt = 0L
+    private val ytBlacklist = HashSet<String>()
     private var adAnnounced = false
     private var clickedVideoLabel = ""
 
@@ -341,7 +373,8 @@ class MosaediAccessibilityService : AccessibilityService() {
     fun begin(taskSpec: A11yTaskSpec) {
         spec = taskSpec
         stage = if (taskSpec.kind == A11yTaskKind.PLAY_YOUTUBE) Stage.YT_RESULTS else Stage.NAVIGATE
-        deadline = SystemClock.elapsedRealtime() + taskSpec.timeoutMs.coerceIn(5_000L, 20_000L)
+        // مهمة جديدة تلغي أي مهمة سابقة؛ لا نقر متأخر من طلب قديم داخل محادثة جديدة
+        deadline = SystemClock.elapsedRealtime() + taskSpec.timeoutMs.coerceIn(5_000L, 60_000L)
         stageAt = SystemClock.elapsedRealtime()
         ytStartedAt = stageAt
         searchClicked = false
@@ -350,6 +383,8 @@ class MosaediAccessibilityService : AccessibilityService() {
         sendClickedAt = 0L
         callClickedAt = 0L
         ytScrolls = 0
+        ytLastScrollAt = 0L
+        ytBlacklist.clear()
         adAnnounced = false
         clickedVideoLabel = ""
         main.removeCallbacks(poller)
@@ -369,7 +404,7 @@ class MosaediAccessibilityService : AccessibilityService() {
     private var volDownDown = false
     private var comboRunnable: Runnable? = null
 
-    /** اضغط زري الصوت معًا ثانية لاستدعاء المساعد. لا نستهلك الحدث فيبقى الصوت يعمل. */
+    /** اضغط زري الصوت معًا نحو ثانية لاستدعاء المساعد من أي تطبيق. لا نستهلك الحدث فيبقى الصوت يعمل. */
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false
@@ -379,10 +414,10 @@ class MosaediAccessibilityService : AccessibilityService() {
             if (comboRunnable == null) {
                 val r = Runnable {
                     comboRunnable = null
-                    if (volUpDown && volDownDown) ScreenOnService.trigger(this, force = true)
+                    if (volUpDown && volDownDown) ScreenOnService.trigger(this, force = true, source = "volume-buttons")
                 }
                 comboRunnable = r
-                main.postDelayed(r, 1_000)
+                main.postDelayed(r, 700)
             }
         } else {
             comboRunnable?.let { main.removeCallbacks(it) }
@@ -423,6 +458,8 @@ class MosaediAccessibilityService : AccessibilityService() {
             "فتحت محادثة ${displayContact(s)} في ${s.app?.displayName} وضغطت زر الاتصال، لكن لم أتأكد أن المكالمة بدأت."
         s.kind == A11yTaskKind.VOICE_CALL ->
             "لم أستطع بدء مكالمة ${s.app?.displayName} مع ${displayContact(s)}. ربما تغيّرت واجهة التطبيق. لم أتصل بأحد."
+        s.kind == A11yTaskKind.OPEN_CHAT ->
+            "لم أجد محادثة ${displayContact(s)} في ${s.app?.displayName} أو لم أتأكد من عنوانها. لم أفتح محادثة أحد."
         else ->
             "لم أستطع إرسال الرسالة إلى ${displayContact(s)} في ${s.app?.displayName}. لم تُرسل الرسالة."
     }
@@ -473,6 +510,7 @@ class MosaediAccessibilityService : AccessibilityService() {
 
     private fun navigate(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
         if (titleVerified(s, root)) {
+            if (s.kind == A11yTaskKind.OPEN_CHAT) { succeedOpenChat(s); return }
             stage = if (s.kind == A11yTaskKind.SEND_MESSAGE) Stage.COMPOSE else Stage.CALL_BUTTON
             stageAt = now
             return
@@ -522,6 +560,7 @@ class MosaediAccessibilityService : AccessibilityService() {
 
     private fun searchResults(s: A11yTaskSpec, root: AccessibilityNodeInfo) {
         if (titleVerified(s, root)) {
+            if (s.kind == A11yTaskKind.OPEN_CHAT) { succeedOpenChat(s); return }
             stage = if (s.kind == A11yTaskKind.SEND_MESSAGE) Stage.COMPOSE else Stage.CALL_BUTTON
             stageAt = SystemClock.elapsedRealtime()
             return
@@ -564,6 +603,13 @@ class MosaediAccessibilityService : AccessibilityService() {
             return true
         }
         return false
+    }
+
+    private fun succeedOpenChat(s: A11yTaskSpec) {
+        clearTask()
+        val message = "فتحت محادثة ${displayContact(s)} في ${s.app?.displayName} وتأكدت من عنوانها."
+        DebugLog.add(this, "a11y", "فُتحت محادثة app=${s.app}")
+        speakThen(message) { returnToApp(RESULT_SENT, message) }
     }
 
     private fun compose(s: A11yTaskSpec, root: AccessibilityNodeInfo, pkg: String) {
@@ -688,52 +734,141 @@ class MosaediAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun youtubeResults(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
-        val adRects = ArrayList<Rect>()
-        for (node in collectNodes(root)) {
-            if (node.isVisibleToUser && rawLabels(node).any { YoutubePick.isAdLabel(it) }) {
-                val r = Rect(); node.getBoundsInScreen(r); adRects.add(r)
+    /**
+     * استخراج بطاقات نتائج يوتيوب من الشجرة كما تظهر فعلًا في الواجهة العربية:
+     * الصورة المصغرة قابلة للنقر وبلا عنوان، والعنوان نص غير قابل للنقر أسفلها،
+     * ووسم «إعلان» في سطر البيانات. لذلك نجمع تسميات كل عقدة داخل حدود
+     * البطاقة القابلة للنقر، ونستبعد شريط البحث واقتراح «هل تقصد…» (نقره
+     * سابقًا أعاد تحميل النتائج وعلّق المهمة حتى المهلة).
+     */
+    private fun youtubeCards(root: AccessibilityNodeInfo): List<Pair<AccessibilityNodeInfo, YoutubePick.Candidate>> {
+        val screenH = resources.displayMetrics.heightPixels
+        val minTop = (screenH * 0.13f).toInt()
+        val minHeight = (screenH * 0.07f).toInt()
+        val all = collectNodes(root).filter { it.isVisibleToUser }
+        fun boundsOf(node: AccessibilityNodeInfo): Rect {
+            val r = Rect(); node.getBoundsInScreen(r); return r
+        }
+        val adRects = all.filter { node ->
+            rawLabels(node).any { YoutubePick.isAdLabel(it) }
+        }.map { boundsOf(it) }
+
+        val cards = ArrayList<Pair<AccessibilityNodeInfo, YoutubePick.Candidate>>()
+        val cardRects = ArrayList<Rect>()
+        val clickables = all.filter { it.isClickable }
+            .map { it to boundsOf(it) }
+            .filter { (_, r) -> r.top >= minTop && r.height() >= minHeight && r.width() > 200 }
+            .sortedByDescending { (_, r) -> r.height() * r.width() }
+        for ((node, r) in clickables) {
+            // بطاقة مكررة متداخلة (حاوية + صورة مصغرة): أبقِ الأكبر فقط
+            val duplicate = cardRects.any { existing ->
+                val overlap = Rect()
+                overlap.setIntersect(existing, r) &&
+                    overlap.height() > minOf(existing.height(), r.height()) * 0.8 &&
+                    overlap.width() > minOf(existing.width(), r.width()) * 0.8
             }
-        }
-        val nodes = ArrayList<AccessibilityNodeInfo>()
-        val candidates = ArrayList<YoutubePick.Candidate>()
-        for (node in collectNodes(root)) {
-            if (!node.isClickable || !node.isVisibleToUser) continue
-            val label = rawLabels(node).maxByOrNull { it.length }.orEmpty()
-            if (label.length < 3) continue
-            val r = Rect(); node.getBoundsInScreen(r)
-            if (r.top < 120 || r.height() < 60) continue // شريط بحث/أزرار صغيرة
+            if (duplicate) continue
+            val labels = LinkedHashSet<String>()
+            for (child in all) {
+                val cr = boundsOf(child)
+                if (cr.centerY() in r.top..r.bottom && cr.centerX() in r.left..r.right) {
+                    labels.addAll(rawLabels(child))
+                }
+            }
+            val label = labels.joinToString(" | ")
+            if (label.length < 3 || YoutubePick.isSuggestionLabel(label)) continue
             val isAd = YoutubePick.isAdLabel(label) ||
-                adRects.any { it.centerY() in r.top..r.bottom }
-            nodes.add(node)
-            candidates.add(YoutubePick.Candidate(label, isAd, r.top))
+                adRects.any { it.centerY() in r.top..r.bottom && it.centerX() in r.left..r.right }
+            cardRects.add(r)
+            cards.add(node to YoutubePick.Candidate(label, isAd, r.top))
         }
+        if (cards.isNotEmpty()) return cards.sortedBy { it.second.top }
+
+        // احتياط: عناوين نصية غير قابلة للنقر؛ النقر يصعد لجدّ قابل للنقر
+        val titles = ArrayList<Pair<AccessibilityNodeInfo, YoutubePick.Candidate>>()
+        for (node in all) {
+            if (node.isClickable || node.isEditable) continue
+            val r = boundsOf(node)
+            if (r.top < minTop || r.height() < 36) continue
+            val label = rawLabels(node).maxByOrNull { it.length }.orEmpty()
+            if (label.length < 4 || YoutubePick.isSuggestionLabel(label)) continue
+            val isAd = YoutubePick.isAdLabel(label) ||
+                adRects.any { it.centerY() in (r.top - 40)..(r.bottom + 320) }
+            titles.add(node to YoutubePick.Candidate(label, isAd, r.top))
+        }
+        return titles.sortedBy { it.second.top }
+    }
+
+    private fun youtubeResults(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        val cards = youtubeCards(root)
+            .filter { TitleMatching.normalizeName(it.second.label) !in ytBlacklist }
+        val candidates = cards.map { it.second }
         val pick = YoutubePick.pickIndex(s.query, candidates)
-        if (pick >= 0 && click(nodes[pick])) {
-            clickedVideoLabel = candidates[pick].label
-            stage = Stage.YT_WATCH
-            stageAt = now
-            // مهلة إضافية لظهور زر تخطي الإعلان والتحقق من العنوان
-            deadline = now + 40_000L
-            DebugLog.add(this, "a11y", "اخترت نتيجة يوتيوب مطابقة للطلب")
+        if (pick >= 0) {
+            val (node, candidate) = cards[pick]
+            if (click(node)) {
+                clickedVideoLabel = candidate.label
+                stage = Stage.YT_WATCH
+                stageAt = now
+                deadline = maxOf(deadline, now + 45_000L)
+                DebugLog.add(this, "a11y", "اخترت نتيجة يوتيوب مطابقة للطلب")
+                return
+            }
+            // نقرة فاشلة: لا تعيد محاولة البطاقة نفسها بلا نهاية
+            ytBlacklist.add(TitleMatching.normalizeName(candidate.label))
             return
         }
-        if (pick < 0 && ytScrolls < 2 && now - ytStartedAt > 4_000L * (ytScrolls + 1)) {
-            if (scrollForward(root)) ytScrolls++
+        // لا مطابقة ظاهرة: مرّر بحثًا عنها (حتى 6 مرات) بدل نقر نتيجة خاطئة
+        if (ytScrolls < 6 && now - ytStartedAt > 2_500L && now - ytLastScrollAt > 1_800L) {
+            if (scrollForward(root)) {
+                ytScrolls++
+                ytLastScrollAt = now
+            }
         }
-        // لا نتيجة مطابقة: لا ننقر أول نتيجة؛ المهلة تفشل صراحة
+    }
+
+    /** زر تخطي حقيقي، لا نص عدّاد «سيتم التخطي بعد…». */
+    private fun findSkipAd(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val matches = collectNodes(root).filter { node ->
+            node.isVisibleToUser && !node.isEditable && rawLabels(node).any { raw ->
+                val n = LocalCommands.normalize(raw)
+                (n.contains("تخطي") || n.contains("skip")) &&
+                    !n.contains("سيتم") && !n.contains("بعد") && n.length <= 30
+            }
+        }
+        return matches.minWithOrNull(
+            compareBy<AccessibilityNodeInfo> { if (hasClickableAncestor(it)) 0 else 1 }
+                .thenBy { boundsHeight(it) }
+        )
     }
 
     private fun youtubeWatch(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
-        // مطابقة تامة حتى لا ننقر نص عدّاد «سيتم التخطي بعد…» أو مشغّل الفيديو
-        val skip = findByHints(root, SKIP_HINTS, emptyList(), exactOnly = true)
+        val skip = findSkipAd(root)
         if (skip != null && click(skip)) {
             DebugLog.add(this, "a11y", "تخطيت إعلان يوتيوب")
             adAnnounced = false
+            stageAt = now
             return
         }
+        val screenH = resources.displayMetrics.heightPixels
+        // إعلان المشغّل قرب أعلى الشاشة فقط؛ وسم إعلان في قائمة النتائج
+        // أسفل الشاشة لا يعني أننا في صفحة مشاهدة أصلًا.
         val adPresent = collectNodes(root).any { node ->
-            node.isVisibleToUser && rawLabels(node).any { YoutubePick.isAdLabel(it) }
+            if (!node.isVisibleToUser) return@any false
+            val r = Rect(); node.getBoundsInScreen(r)
+            r.top < screenH * 0.4 && rawLabels(node).any { YoutubePick.isAdLabel(it) }
+        }
+        val watchHints = listOf("اشتراك", "subscribe", "أعجبني", "like", "مشاركة", "share", "حفظ", "save")
+        val onWatchPage = hasLabel(root, PLAYER_HINTS) || hasLabel(root, watchHints)
+
+        // ما زلنا في النتائج بعد نقرة (اقتراح/بطاقة لم تفتح): عد للبحث ومرّر
+        if (!onWatchPage && !adPresent && now - stageAt > 4_000L) {
+            ytBlacklist.add(TitleMatching.normalizeName(clickedVideoLabel))
+            stage = Stage.YT_RESULTS
+            ytStartedAt = now
+            deadline = maxOf(deadline, now + 30_000L)
+            DebugLog.add(this, "a11y", "لم تُفتح صفحة المشاهدة؛ عودة لنتائج يوتيوب")
+            return
         }
         if (adPresent && !adAnnounced && now - stageAt > 3_000) {
             adAnnounced = true
@@ -746,13 +881,12 @@ class MosaediAccessibilityService : AccessibilityService() {
             collectNodes(root).any { node ->
                 node.isVisibleToUser && rawLabels(node).any { TitleMatching.queryMatches(s.query, it) }
             }
-        val playerOk = hasLabel(root, PLAYER_HINTS)
-        if (titleOk && (playerOk || now - stageAt > 6_000)) {
+        if (onWatchPage && titleOk) {
             clearTask()
             speakThen("بدأ تشغيل: ${s.query.ifBlank { clickedVideoLabel }}", null)
             return
         }
-        if (now - stageAt > 40_000) {
+        if (now - stageAt > 45_000) {
             fail("فتحت يوتيوب لكن لم أتأكد أن المقطع المطلوب يعمل: ${s.query}.")
         }
     }
@@ -915,6 +1049,7 @@ class MosaediAccessibilityService : AccessibilityService() {
     }
 
     private fun finishSpeech() {
+        SpeechGuard.markDone()
         main.post {
             val cb = onSpeechDone
             onSpeechDone = null
@@ -930,7 +1065,16 @@ class MosaediAccessibilityService : AccessibilityService() {
                 val e = tts
                 if (status == TextToSpeech.SUCCESS && e != null) {
                     ttsReady = true
-                    e.language = Locale("ar")
+                    e.language = Locale("ar", "SA")
+                    try {
+                        val voice = e.voices?.filter { it.locale.language == "ar" }
+                            ?.maxByOrNull { v ->
+                                v.quality * 10 - v.latency +
+                                    (if (v.isNetworkConnectionRequired) 0 else 400) +
+                                    (if ("female" in v.name.lowercase()) 120 else 0)
+                            }
+                        if (voice != null) e.voice = voice
+                    } catch (ex: Exception) { /* اللغة تكفي */ }
                     e.setOnUtteranceProgressListener(speechListener)
                     val p = pendingSpeech
                     pendingSpeech = null
@@ -952,8 +1096,30 @@ class MosaediAccessibilityService : AccessibilityService() {
         onSpeechDone = then
         engine.setSpeechRate(prefs.speechRate)
         engine.setPitch(prefs.pitch)
-        val r = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mosaedi-device")
+        // تركيز صوتي يخفض المقطع مؤقتًا أثناء الإعلان ثم يعيده،
+        // ولهجة بيضاء لكل إعلان
+        try {
+            val am = getSystemService(android.media.AudioManager::class.java)
+            am?.requestAudioFocus(
+                android.media.AudioFocusRequest.Builder(
+                    android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                ).setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                ).build()
+            )
+        } catch (e: Exception) { /* النطق يعمل بدونه */ }
+        SpeechGuard.markSpeaking(text.length, prefs.speechRate)
+        val r = engine.speak(
+            WhiteDialect.polish(text), TextToSpeech.QUEUE_FLUSH, null, "mosaedi-device"
+        )
         if (r != TextToSpeech.SUCCESS) finishSpeech()
+        // مراقب: إعلان عالق لا يجمّد خطوات الجهاز
+        main.postDelayed({
+            if (onSpeechDone === then) finishSpeech()
+        }, (text.length * 160L).coerceIn(5_000L, 40_000L))
     }
 
     // ───────────── مساعدات الشجرة ─────────────

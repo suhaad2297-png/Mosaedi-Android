@@ -117,7 +117,7 @@ class Prefs(context: Context) : ContactAliasStore {
         set(v) = sp.edit().putBoolean(K_AUTO, v).apply()
 
     var speechRate: Float
-        get() = sp.getFloat(K_RATE, 1.0f)
+        get() = sp.getFloat(K_RATE, 0.95f)
         set(v) = sp.edit().putFloat(K_RATE, v).apply()
 
     var pitch: Float
@@ -127,12 +127,13 @@ class Prefs(context: Context) : ContactAliasStore {
     /** اسم المساعد: يختاره المستخدم (مثلًا «سعد»)، ويُقرأ في الترحيب ويُرسل للذكاء الاصطناعي. */
     var assistantName: String
         get() = sp.getString(K_NAME, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_NAME
-        set(v) = sp.edit().putString(K_NAME, v.trim().take(MAX_NAME_LENGTH).ifEmpty { DEFAULT_NAME }).apply()
+        set(v) { sp.edit().putString(K_NAME, v.trim().take(MAX_NAME_LENGTH).ifEmpty { DEFAULT_NAME }).commit() }
 
     /** تشغيل المساعد تلقائيًا (استماع) عند فتح قفل الشاشة. الافتراضي: مفعّل، ويُطفأ بأمر صوتي أو من الإعدادات. */
     var autoStart: Boolean
         get() = sp.getBoolean(K_AUTOSTART, true) // يعمل دائمًا حتى يطفئه المستخدم
-        set(v) = sp.edit().putBoolean(K_AUTOSTART, v).apply()
+        // commit: حالة إعداد حرجة لا يجوز أن تضيع إن قتل EMUI العملية قبل كتابة apply
+        set(v) { sp.edit().putBoolean(K_AUTOSTART, v).commit() }
 
     var currentConversationId: Long
         get() = sp.getLong(K_CONV, -1L)
@@ -140,11 +141,100 @@ class Prefs(context: Context) : ContactAliasStore {
 
     /**
      * مدة الصمت (مللي ثانية) التي تنهي التسجيل بعد الكلام. أطول من المعتاد
-     * لأن صوت المستخدم واطٍ ووقفاته أطول؛ قابلة للضبط من الإعدادات (1500..5000).
+     * لأن صوت المستخدم واطٍ ووقفاته أطول؛ قابلة للضبط من الإعدادات (1200..5000).
      */
     var silenceStopMs: Long
-        get() = sp.getLong(K_SILENCE, DEFAULT_SILENCE_STOP_MS).coerceIn(1_500L, 5_000L)
-        set(v) = sp.edit().putLong(K_SILENCE, v.coerceIn(1_500L, 5_000L)).apply()
+        get() = sp.getLong(K_SILENCE, DEFAULT_SILENCE_STOP_MS).coerceIn(1_200L, 5_000L)
+        set(v) = sp.edit().putLong(K_SILENCE, v.coerceIn(1_200L, 5_000L)).apply()
+
+    /**
+     * تأكيد يدوي أن المستخدم ضبط تشغيل التطبيق عند الشركة المصنعة
+     * (هواوي: تعطيل الإدارة التلقائية وتفعيل التشغيل التلقائي/الثانوي/الخلفية).
+     * لا توجد واجهة Android تكشف هذا الإعداد، فلا يدّعي المعالج معرفته:
+     * يبقى «ناقصًا» حتى يؤكده المستخدم بنفسه بعد ضبطه.
+     */
+    var manufacturerAutostartConfirmed: Boolean
+        get() = sp.getBoolean(K_OEM_AUTOSTART, false)
+        set(v) { sp.edit().putBoolean(K_OEM_AUTOSTART, v).commit() }
+
+    /** آخر طلب تشغيل يوتيوب ووقته، حتى يفهم «شغل الأغنية» وحده إشارةً له. */
+    var lastMediaQuery: String
+        get() = sp.getString(K_LAST_MEDIA, "") ?: ""
+        set(v) = sp.edit().putString(K_LAST_MEDIA, v.trim().take(160))
+            .putLong(K_LAST_MEDIA_AT, System.currentTimeMillis()).apply()
+
+    val lastMediaAt: Long get() = sp.getLong(K_LAST_MEDIA_AT, 0L)
+
+    /** كلمة التنبيه «مساعدي»: استماع محلي دائم في الخلفية. الافتراضي مفعّل. */
+    var wakeWordEnabled: Boolean
+        get() = sp.getBoolean(K_WAKE_ENABLED, true)
+        set(v) { sp.edit().putBoolean(K_WAKE_ENABLED, v).commit() }
+
+    /** الاسم الذي سُجلت به عيّنات كلمة التنبيه؛ قديمًا كان دائمًا «مساعدي». */
+    val wakeTemplatesName: String
+        get() = sp.getString(K_WAKE_TEMPLATES_NAME, null)?.takeIf { it.isNotBlank() }
+            ?: if (wakeTemplatesCount > 0) DEFAULT_NAME else assistantName
+
+    /** كلمة التنبيه تتبع اسم المساعد المختار نفسه، بلا التباس. */
+    val wakeNameMatchesAssistant: Boolean
+        get() = WakeWord.templatesMatchName(wakeTemplatesName, assistantName)
+
+    /** عيّنات محفوظة لكن فك تشفيرها/قراءتها يفشل: حالة مختلفة عن عدم التسجيل. */
+    fun wakeTemplatesUnreadable(): Boolean {
+        val stored = sp.getString(K_WAKE_TEMPLATES, "") ?: ""
+        return stored.isNotEmpty() && rawWakeTemplates().size < 3
+    }
+
+    /** آخر تنبيه نقص إعداد وبصمته، محفوظان حتى لا يتكرر التنبيه كل رجوع. */
+    var setupWarnSignature: String
+        get() = sp.getString(K_SETUP_WARN_SIG, "") ?: ""
+        set(v) { sp.edit().putString(K_SETUP_WARN_SIG, v).commit() }
+    var setupWarnAt: Long
+        get() = sp.getLong(K_SETUP_WARN_AT, 0L)
+        set(v) { sp.edit().putLong(K_SETUP_WARN_AT, v).commit() }
+
+    /** كل العيّنات القابلة للقراءة بصرف النظر عن الاسم المسجلة به. */
+    fun rawWakeTemplates(): List<WakeWord.Template> {
+        val raw = SecureStore.decrypt(sp.getString(K_WAKE_TEMPLATES, "") ?: "")
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n").mapNotNull { WakeWord.Template.deserialize(it) }
+    }
+
+    /** بصمات كلمة التنبيه لاسم المساعد الحالي فقط، مشفرة محليًا لا تغادر الجهاز. */
+    fun wakeTemplates(): List<WakeWord.Template> =
+        if (wakeNameMatchesAssistant) rawWakeTemplates() else emptyList()
+
+    /**
+     * يحفظ ثم يقرأ راجعًا من التخزين ويتحقق من العدد؛ لا نجاح معلن
+     * قبل قراءة فعلية. يعيد عدد العيّنات المقروءة راجعة (٠ عند الفشل).
+     */
+    fun saveWakeTemplates(
+        templates: List<WakeWord.Template>,
+        name: String = assistantName
+    ): Int {
+        val raw = templates.joinToString("\n") { it.serialize() }
+        val committed = sp.edit()
+            .putString(K_WAKE_TEMPLATES, if (raw.isEmpty()) "" else SecureStore.encrypt(raw))
+            .putString(K_WAKE_TEMPLATES_NAME, name.trim())
+            .putLong(K_WAKE_TEMPLATES_AT, System.currentTimeMillis())
+            .putInt(K_WAKE_TEMPLATES_COUNT, templates.size)
+            .commit()
+        if (!committed) return 0
+        return wakeTemplates().size
+    }
+
+    fun clearWakeTemplates() {
+        sp.edit().remove(K_WAKE_TEMPLATES).remove(K_WAKE_TEMPLATES_NAME)
+            .putLong(K_WAKE_TEMPLATES_AT, System.currentTimeMillis())
+            .putInt(K_WAKE_TEMPLATES_COUNT, 0)
+            .commit()
+    }
+
+    /** طابع آخر حفظ للعيّنات؛ حلقة الكشف تراقبه لتعيد التحميل دون إعادة تشغيل. */
+    val wakeTemplatesUpdatedAt: Long get() = sp.getLong(K_WAKE_TEMPLATES_AT, 0L)
+
+    /** عدد العيّنات المحفوظة دون فك تشفير، للتشخيص والإشعار. */
+    val wakeTemplatesCount: Int get() = sp.getInt(K_WAKE_TEMPLATES_COUNT, -1)
 
     /** إعلان الإشعارات الواردة صوتيًا (تقرأه خدمة الإشعارات عند ربطها). */
     var readNotifications: Boolean
@@ -217,7 +307,7 @@ class Prefs(context: Context) : ContactAliasStore {
     companion object {
         const val DEFAULT_NAME = "مساعدي"
         const val MAX_NAME_LENGTH = 24
-        const val DEFAULT_SILENCE_STOP_MS = 2_800L
+        const val DEFAULT_SILENCE_STOP_MS = 2_400L
         /** عمر رمز الجلسة: يكفي لضغط إشعار التنبيه، ولا يصلح لإعادة استعمال لاحقة. */
         const val LISTEN_TOKEN_TTL_MS = 5 * 60_000L
         private const val K_NAME = "assistant_name"
@@ -232,7 +322,17 @@ class Prefs(context: Context) : ContactAliasStore {
         private const val K_CONV = "current_conversation"
         private const val K_ALIASES = "contact_aliases_enc"
         private const val K_SILENCE = "silence_stop_ms"
+        private const val K_OEM_AUTOSTART = "oem_autostart_confirmed"
+        private const val K_LAST_MEDIA = "last_media_query"
+        private const val K_LAST_MEDIA_AT = "last_media_at"
         private const val K_READ_NOTIF = "notif_announce_enabled" // نفس مفتاح MosaediNotificationListenerService.Keys
+        private const val K_WAKE_ENABLED = "wake_word_enabled"
+        private const val K_WAKE_TEMPLATES = "wake_templates_enc"
+        private const val K_WAKE_TEMPLATES_AT = "wake_templates_at"
+        private const val K_WAKE_TEMPLATES_COUNT = "wake_templates_count"
+        private const val K_WAKE_TEMPLATES_NAME = "wake_templates_name"
+        private const val K_SETUP_WARN_SIG = "setup_warn_signature"
+        private const val K_SETUP_WARN_AT = "setup_warn_at"
         private const val K_LISTEN_TOKEN = "listen_session_token"
         private const val K_LISTEN_TOKEN_EXPIRY = "listen_session_token_expiry"
     }

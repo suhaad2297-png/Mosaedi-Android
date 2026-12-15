@@ -98,6 +98,32 @@ function parseIntent(raw) {
   };
 }
 
+/** تعليمات استدعاء واحد: نية أو دردشة، حتى لا يستهلك كل طلب حصتين من المزوّد. */
+function combinedPromptFor(name) {
+  return INTENT_PROMPT + '\n' + [
+    'إذا كانت intent هي none فضع في say الرد الكامل على المستخدم: عربي مبسط، جملتان إلى أربع، بلا Markdown، وإن لم تتأكد فقل ذلك ولا تختلق.',
+    'إذا كانت intent إجراءً فضع في say جملة قصيرة تلخص ما فهمته فقط؛ التطبيق سيطلب تأكيد المستخدم قبل التنفيذ.',
+    'لا تقل أبدًا «ليس لدي صلاحية» أو «لا أستطيع» في طلب اتصال أو رسالة أو فتح تطبيق أو تشغيل؛ اترك الحقل الناقص فارغًا والتطبيق سيسأل.',
+    cleanAssistantName(name) ? 'اسم المساعد الذي اختاره المستخدم هو «' + cleanAssistantName(name) + '».' : '',
+  ].filter(Boolean).join('\n');
+}
+
+/** يحوّل مخرجات الاستدعاء الواحد إلى {reply, action?}. */
+function parseCombined(raw) {
+  const intent = parseIntent(raw);
+  if (intent) return intent;
+  const text = String(raw || '').trim();
+  const a = text.indexOf('{'); const b = text.lastIndexOf('}');
+  if (a !== -1 && b > a) {
+    try {
+      const obj = JSON.parse(text.slice(a, b + 1));
+      const say = typeof obj.say === 'string' ? obj.say.trim() : '';
+      if (say) return { reply: say };
+    } catch (_) {}
+  }
+  return { reply: text };
+}
+
 /** يحوّل مخرجات النموذج إلى {reply, action?}. إن لم تكن JSON صالحًا يعيد النص كما هو. */
 function parseModelOutput(raw) {
   const text = String(raw || '').trim();
@@ -216,7 +242,7 @@ function buildRequest(cfg, messages, system = SYSTEM_PROMPT) {
     const payload = JSON.stringify({
       model: cfg.model,
       // نماذج الاستدلال تستهلك جزءًا من الحد في التفكير، فنرفع الحد ونقلل جهد التفكير
-      max_completion_tokens: cfg.maxTokens * 3,
+      max_completion_tokens: cfg.maxTokens,
       reasoning_effort: 'low',
       messages: [{ role: 'system', content: system }].concat(messages),
     });
@@ -287,6 +313,7 @@ function callUpstream(cfg, messages, system = SYSTEM_PROMPT, timeoutMs = cfg.ups
         if (res.statusCode < 200 || res.statusCode >= 300) {
           const err = new Error('upstream status ' + res.statusCode + ' (' + cfg.provider + ')');
           err.upstreamStatus = res.statusCode;
+          err.retryAfter = res.headers['retry-after'] || '';
           return reject(err);
         }
         try {
@@ -488,24 +515,20 @@ function createServer(cfg = loadConfig()) {
         const messages = sanitizeMessages(parsed && parsed.messages);
         if (!messages) return sendJson(res, 400, { error: 'invalid_messages' });
         try {
-          const deadline = Date.now() + cfg.requestTimeoutMs;
-          const remaining = () => deadline - Date.now();
-          // المرحلة 1: استخراج النية (اتصال/رسالة/تشغيل/فتح تطبيق). فشلها لا يمنع الدردشة العادية.
-          let intent = null;
-          try {
-            intent = parseIntent(await callUpstream(cfg, messages.slice(-6), INTENT_PROMPT, remaining()));
-          } catch (e) {
-            if (e.timeout && remaining() <= 0) throw e;
-            if (!e.timeout) console.error('[intent]', e.message);
-          }
-          if (intent) return sendJson(res, 200, intent);
-          if (remaining() <= 0) throw Object.assign(new Error('request deadline exceeded'), { timeout: true });
-          // المرحلة 2: دردشة عادية ضمن المهلة الإجمالية نفسها
-          const out = parseModelOutput(await callUpstream(cfg, messages, systemPromptFor(parsed && parsed.assistantName), remaining()));
+          // استدعاء مزوّد واحد فقط لكل رسالة: حدود Groq الحالية للنموذج
+          // 10 طلبات/دقيقة و100/يوم و8K رمز/دقيقة، واستدعاءا نية+دردشة
+          // كانا يستهلكان الحصة مرتين ويحوّلان 429 إلى فشل متكرر.
+          const out = parseCombined(await callUpstream(cfg, messages.slice(-8), combinedPromptFor(parsed && parsed.assistantName), cfg.requestTimeoutMs));
           return sendJson(res, 200, out);
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[upstream]', e.message); // لا نطبع المفتاح ولا نصوص المستخدم
+          if (e.upstreamStatus === 429) {
+            if (e.retryAfter) res.setHeader('retry-after', String(e.retryAfter).slice(0, 32));
+            return sendJson(res, 429, { error: 'rate_limited' });
+          }
+          if (e.upstreamStatus === 401 || e.upstreamStatus === 403) return sendJson(res, 503, { error: 'provider_auth_error' });
+          if (e.upstreamStatus === 404) return sendJson(res, 503, { error: 'provider_model_unavailable' });
           return sendJson(res, 502, { error: 'upstream_error' });
         }
       }
@@ -523,6 +546,8 @@ function createServer(cfg = loadConfig()) {
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[stt]', e.message);
+          if (e.upstreamStatus === 429) return sendJson(res, 429, { error: 'rate_limited' });
+          if (e.upstreamStatus === 401 || e.upstreamStatus === 403) return sendJson(res, 503, { error: 'provider_auth_error' });
           return sendJson(res, 502, { error: 'upstream_error' });
         }
       }
@@ -536,7 +561,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, systemPromptFor, cleanHint, buildSttPrompt, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, parseCombined, combinedPromptFor, systemPromptFor, cleanHint, buildSttPrompt, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();

@@ -37,13 +37,24 @@ data class ChatResult(val reply: String, val action: ActionRequest?)
  * مشفرًا Base64(UTF-8) مع جسم WAV الخام كما هو.
  * نقطة ربط للخادم: قراءة الترويسة X-Mosaedi-Hint وفك Base64 بدل ?hint=.
  *
- * مهلات: بدء Render البارد قد يتجاوز 50 ثانية؛ مهلة الصحة 90ث، ومهلة قراءة
- * المحادثة/التحويل 120ث تتسع للبدء البارد + مهلة الخادم الإجمالية (55ث افتراضيًا).
+ * مهلات: بدء Render البارد قد يتجاوز 50 ثانية، لذلك يُسخَّن الخادم عند فتح
+ * التطبيق/فتح القفل ([warmUp]) قبل أن يحتاجه أمر، ومهلات القراءة 75ث
+ * تتسع للبدء البارد دون تعليق صامت من دقيقتين. الواجهة تعلن التقدم صوتيًا.
  */
 object AiClient {
     private const val CONNECT_TIMEOUT_MS = 20_000
-    private const val CHAT_READ_TIMEOUT_MS = 120_000
-    private const val HEALTH_READ_TIMEOUT_MS = 90_000
+    private const val CHAT_READ_TIMEOUT_MS = 75_000
+    private const val HEALTH_READ_TIMEOUT_MS = 75_000
+    // الخادم المنشور يستدعي المزوّد مرتين (نية ثم دردشة)؛ تاريخ 20 رسالة
+    // قد يضرب حد رموز المزوّد فيعود 502 بينما اختبار «جاهز» القصير ينجح.
+    // سياق قصير يكفي للمحادثة ويقلل الرموز في الاستدعاءين معًا.
+    private const val MAX_CHAT_BODY_BYTES = 12_000
+    private const val MAX_CHAT_MESSAGES = 8
+    private const val MAX_CHAT_MESSAGE_CHARS = 2_000
+
+    /** آخر تشخيص آمن للمحادثة: حالة وخطأ خادم وحجم فقط، بلا محتوى أو رمز. */
+    @Volatile var lastChatDiagnostic: String = "لا محادثة بعد"
+        private set
     const val HINT_HEADER = "X-Mosaedi-Hint"
     const val DEVICE_HEADER = "X-Mosaedi-Device"
 
@@ -66,9 +77,34 @@ object AiClient {
         }
     }
 
+    /** يحتفظ بأحدث الرسائل ضمن حد بايتات آمن، وآخر رسالة دائمًا موجودة. */
+    internal fun trimHistory(history: List<Pair<String, String>>): List<Pair<String, String>> {
+        val kept = ArrayDeque<Pair<String, String>>()
+        var bytes = 0
+        for ((role, raw) in history.asReversed()) {
+            if (kept.size >= MAX_CHAT_MESSAGES) break
+            if (role != "user" && role != "assistant") continue
+            var content = raw.trim().take(MAX_CHAT_MESSAGE_CHARS)
+            if (content.isEmpty()) continue
+            var size = content.toByteArray(Charsets.UTF_8).size + 48
+            if (kept.isEmpty() && size > MAX_CHAT_BODY_BYTES) {
+                while (content.isNotEmpty() && size > MAX_CHAT_BODY_BYTES) {
+                    content = content.dropLast(maxOf(1, content.length / 8))
+                    size = content.toByteArray(Charsets.UTF_8).size + 48
+                }
+            }
+            if (bytes + size > MAX_CHAT_BODY_BYTES) {
+                if (kept.isNotEmpty()) break
+            }
+            kept.addFirst(role to content)
+            bytes += size
+        }
+        return kept.toList()
+    }
+
     fun buildChatBody(history: List<Pair<String, String>>, assistantName: String = ""): String {
         val arr = JSONArray()
-        for ((role, content) in history) {
+        for ((role, content) in trimHistory(history)) {
             arr.put(JSONObject().put("role", role).put("content", content))
         }
         val body = JSONObject().put("messages", arr).put("lang", "ar")
@@ -113,22 +149,63 @@ object AiClient {
     fun chat(baseUrl: String, token: String, history: List<Pair<String, String>>, deviceId: String = ""): String =
         chatResult(baseUrl, token, history, deviceId = deviceId).reply
 
+    /**
+     * فشل قد يسببه التاريخ/حجم الرموز أو عطل مزوّد مؤقت يستحق محاولة أخيرة
+     * واحدة برسالة المستخدم الأخيرة فقط، لا تكرار الحمولة نفسها التي فشلت.
+     */
+    internal fun shouldRetryChat(code: Int, attempt: Int): Boolean =
+        attempt == 0 && code in setOf(400, 413)
+
+    /** أحدث رسالة مستخدم وحدها لحمولة الإنقاذ؛ فارغة إن لا رسالة مستخدم. */
+    internal fun minimalHistory(history: List<Pair<String, String>>): List<Pair<String, String>> {
+        val last = history.lastOrNull { it.first == "user" && it.second.isNotBlank() } ?: return emptyList()
+        return listOf("user" to last.second.trim().take(MAX_CHAT_MESSAGE_CHARS))
+    }
+
+    /** اسم خطأ الخادم الآمن من جسم JSON، من قائمة بيضاء فقط. */
+    internal fun serverErrorName(body: String): String {
+        val name = try { JSONObject(body).optString("error", "") } catch (e: JSONException) { "" }
+        return name.takeIf { it in setOf("unauthorized", "rate_limited", "ai_not_configured", "provider_auth_error", "provider_model_unavailable", "too_large", "invalid_json", "invalid_messages", "upstream_timeout", "upstream_error", "internal_error", "not_found") } ?: "unknown"
+    }
+
     fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>, assistantName: String = "", deviceId: String = ""): ChatResult {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
-        val (code, text) = request("POST", "$base/v1/chat", token, buildChatBody(history, assistantName), CHAT_READ_TIMEOUT_MS, deviceId)
-        if (code !in 200..299) throw statusError(code)
-        return parseResult(text)
+        val bodies = listOf(buildChatBody(history, assistantName), buildChatBody(minimalHistory(history), assistantName))
+        var attempt = 0
+        while (true) {
+            val body = bodies[attempt]
+            val (code, text) = request("POST", "$base/v1/chat", token, body, CHAT_READ_TIMEOUT_MS, deviceId)
+            lastChatDiagnostic = "chat attempt=${attempt + 1} http=$code error=${serverErrorName(text)} bytes=${body.toByteArray(Charsets.UTF_8).size}"
+            if (code in 200..299) {
+                try { return parseResult(text) } catch (e: AiException) {
+                    // رد فارغ/فاسد من نموذج استدلال: أنقذ برسالة أخيرة فقط مرة واحدة
+                    if (attempt != 0 || bodies[1] == bodies[0]) throw e
+                    attempt += 1
+                    continue
+                }
+            }
+            if (!shouldRetryChat(code, attempt)) throw statusError(code, serverErrorName(text))
+            attempt += 1
+            // انتظار أطول من السابق: 502 قد يكون حد رموز/معدل مزوّد متنكرًا
+            try { Thread.sleep(4_000L) } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw statusError(code, serverErrorName(text))
+            }
+        }
     }
 
     /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. التلميح في ترويسة، لا في الرابط. */
-    fun transcribe(baseUrl: String, token: String, wav: ByteArray, hint: String = "", deviceId: String = ""): String {
+    fun transcribe(
+        baseUrl: String, token: String, wav: ByteArray, hint: String = "", deviceId: String = "",
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS, readTimeoutMs: Int = CHAT_READ_TIMEOUT_MS
+    ): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$base/v1/transcribe").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = CHAT_READ_TIMEOUT_MS
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "audio/wav")
@@ -171,6 +248,24 @@ object AiClient {
         }
     }
 
+    @Volatile private var lastWarmAt = 0L
+
+    /**
+     * تسخين الخادم في الخلفية (بدء Render البارد) دون انتظار نتيجة.
+     * يُستدعى عند فتح التطبيق وعند فتح القفل، مخنوقًا زمنيًا حتى لا
+     * يتحول لطلبات متكررة. لا يرسل أي محتوى مستخدم.
+     */
+    fun warmUp(baseUrl: String, token: String, deviceId: String = "") {
+        val base = normalizeBaseUrl(baseUrl) ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastWarmAt < 4 * 60_000L) return
+        lastWarmAt = now
+        Thread {
+            try { request("GET", "$base/health", token, null, HEALTH_READ_TIMEOUT_MS, deviceId) }
+            catch (e: Exception) { /* التسخين اختياري؛ الأمر الحقيقي سيظهر الخطأ */ }
+        }.apply { isDaemon = true; name = "mosaedi-warmup" }.start()
+    }
+
     fun health(baseUrl: String, token: String, deviceId: String = ""): HealthStatus {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         val (code, text) = request("GET", "$base/health", token, null, HEALTH_READ_TIMEOUT_MS, deviceId)
@@ -178,12 +273,12 @@ object AiClient {
         return parseHealth(text)
     }
 
-    internal fun statusError(code: Int): AiException = when (code) {
-        401, 403 -> AiException(AiException.Kind.UNAUTHORIZED, "http $code")
-        429 -> AiException(AiException.Kind.RATE_LIMITED, "http 429")
-        503 -> AiException(AiException.Kind.AI_UNAVAILABLE, "http 503")
-        504 -> AiException(AiException.Kind.TIMEOUT, "http 504")
-        else -> AiException(AiException.Kind.SERVER, "http $code")
+    internal fun statusError(code: Int, serverError: String = "unknown"): AiException = when (code) {
+        401, 403 -> AiException(AiException.Kind.UNAUTHORIZED, "http $code $serverError")
+        429 -> AiException(AiException.Kind.RATE_LIMITED, "http 429 $serverError")
+        503 -> AiException(AiException.Kind.AI_UNAVAILABLE, "http 503 $serverError")
+        504 -> AiException(AiException.Kind.TIMEOUT, "http 504 $serverError")
+        else -> AiException(AiException.Kind.SERVER, "http $code $serverError")
     }
 
     private fun request(method: String, url: String, token: String, body: String?, readTimeoutMs: Int, deviceId: String = ""): Pair<Int, String> {

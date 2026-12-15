@@ -41,6 +41,17 @@ enum class TargetApp(val id: String, val spokenAr: String) {
     companion object {
         fun fromId(id: String?): TargetApp? =
             entries.firstOrNull { it.id == id?.trim()?.lowercase(java.util.Locale.ROOT) }
+
+        /** تطبيق منطوق عربيًا/إنجليزيًا في جواب سؤال واحد. */
+        fun fromSpoken(text: String): TargetApp? {
+            val n = LocalCommands.normalize(text)
+            return when {
+                listOf("واتس", "واتساب", "whatsapp").any { n.contains(it) } -> WHATSAPP
+                listOf("بوتيم", "botim").any { n.contains(it) } -> BOTIM
+                listOf("ايمو", "إيمو", "imo").any { LocalCommands.normalize(it) in n } -> IMO
+                else -> null
+            }
+        }
     }
 }
 
@@ -62,6 +73,9 @@ sealed class LocalIntent {
 
     /** تشغيل محتوى (سورة/أغنية/…) عبر يوتيوب؛ [query] نص البحث. */
     data class PlayMedia(val query: String, val kind: MediaKind) : LocalIntent()
+
+    /** بحث عن شخص وفتح محادثته فقط، دون اتصال أو إرسال. */
+    data class OpenChat(val contact: String?, val app: TargetApp?) : LocalIntent()
 
     object AskTime : LocalIntent()
 

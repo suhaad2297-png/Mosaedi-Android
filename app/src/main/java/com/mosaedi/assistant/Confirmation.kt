@@ -94,6 +94,10 @@ object Confirmation {
                 "أرسل لي $who $where$numberPart الرسالة دي: «${intent.text.orEmpty()}»؟ " +
                     "قول أيوه للإرسال، أو لا للإلغاء."
             }
+            is LocalIntent.OpenChat -> {
+                val app = intent.app ?: TargetApp.WHATSAPP
+                "أفتح محادثة $who في ${app.spokenAr}؟ قول أيوه للفتح، أو لا للإلغاء."
+            }
             else -> "أنفّذ؟ قول أيوه أو لا."
         }
     }
@@ -520,11 +524,13 @@ object ConversationDialogue {
         DialogueTransition(null, DialogueEffect.Expired("انتهى الوقت، لغيت الموضوع. قول الأمر من جديد."))
 
     private fun extractContactAnswer(raw: String): String? {
-        ContactResolver.parseSpelledName(raw)?.let { return it }
+        // التهجئة تبقى كما نُطقت؛ حسم صيغة واحدة مبكرًا كان يضيّع Jennifer
+        if (ContactResolver.parseSpelledNameVariants(raw).isNotEmpty()) return raw.trim()
         ContactResolver.parseSpokenPhoneNumber(raw)?.let { return it }
         return when (val intent = CommandParser.parseIntent(raw)) {
             is LocalIntent.Call -> intent.contact
             is LocalIntent.SendMessage -> intent.contact
+            is LocalIntent.OpenChat -> intent.contact
             else -> raw.trim().trim('؟', '?', '،', ',').ifBlank { null }
         }
     }

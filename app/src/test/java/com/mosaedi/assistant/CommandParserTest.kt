@@ -32,7 +32,7 @@ class CommandParserTest {
     @Test fun playMusic() {
         val a = CommandParser.parsePlay("شغل لي أغنية لأم كلثوم")
         assertEquals("play_media", a?.type)
-        assertEquals("لام كلثوم", a?.text)
+        assertEquals("لأم كلثوم", a?.text)
         assertEquals("play_media", CommandParser.parsePlay("ابحث في اليوتيوب عن القرآن الكريم")?.type)
     }
 
@@ -180,6 +180,27 @@ class SudaneseIntentTest {
         val song = CommandParser.parseIntent("شغل أغنية لأم كلثوم") as LocalIntent.PlayMedia
         assertEquals(MediaKind.SONG, song.kind)
         assertTrue(song.query.contains("كلثوم"))
+    }
+
+    @Test fun playSttErrorsFromRealTest() {
+        // ما سمعه التطبيق فعلًا في اختبار سها
+        val intent = CommandParser.parseIntent(
+            "شغف الأغنية برج الحوت العمر دياب وسويت خطي للإعلان"
+        ) as LocalIntent.PlayMedia
+        assertEquals(MediaKind.SONG, intent.kind)
+        assertEquals("برج الحوت عمرو دياب", intent.query)
+        assertEquals(
+            "برج الحوت عمرو دياب",
+            CommandParser.correctMediaQuery("برج الحوت العمر دياب وسوي تخطي للإعلان")
+        )
+    }
+
+    @Test fun barePlayRequest() {
+        assertTrue(CommandParser.isBarePlayRequest("شغل الأغنية"))
+        assertTrue(CommandParser.isBarePlayRequest("شغف الاغنية"))
+        assertTrue(CommandParser.isBarePlayRequest("شغل المقطع"))
+        assertEquals(false, CommandParser.isBarePlayRequest("شغل أغنية برج الحوت"))
+        assertEquals(false, CommandParser.isBarePlayRequest("افتح الواتس"))
     }
 
     @Test fun notificationPhrases() {
