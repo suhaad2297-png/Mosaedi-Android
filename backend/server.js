@@ -379,9 +379,12 @@ function buildMultipart(fields, file) {
 }
 
 /** تحويل الكلام إلى نص عبر Groq (Whisper). مستقل عن مزوّد الدردشة. */
-async function transcribe(cfg, audio, hint, timeoutMs = cfg.upstreamTimeoutMs) {
-  const fields = { model: cfg.sttModel, language: 'ar', response_format: 'json', temperature: '0' };
-  fields.prompt = buildSttPrompt(hint);
+async function transcribe(cfg, audio, hint, timeoutMs = cfg.upstreamTimeoutMs, purpose = '') {
+  const fields = { model: cfg.sttModel, language: 'ar', response_format: 'verbose_json', temperature: '0' };
+  // التحقق من كلمة التنبيه: لا نحقن كلمات اللهجة/الأسماء، فهي تُنتج هلوسة تشبه الاسم من الضجيج
+  const wakeOnly = purpose === 'wake';
+  const prompt = wakeOnly ? '' : buildSttPrompt(hint);
+  if (prompt) fields.prompt = prompt;
   const mp = buildMultipart(
     fields,
     { name: 'audio.wav', type: 'audio/wav', data: audio }
@@ -399,7 +402,37 @@ async function transcribe(cfg, audio, hint, timeoutMs = cfg.upstreamTimeoutMs) {
   }
   let data;
   try { data = JSON.parse(r.text); } catch (_) { throw new Error('bad stt body'); }
-  return String(data.text || '').trim();
+  return cleanTranscript(data, prompt);
+}
+
+/**
+ * يُسقط ما يهلوسه Whisper على الضجيج: مقاطع احتمال عدم الكلام فيها عالٍ،
+ * أو ثقتها منخفضة جدًا، أو نصها مكرر بشدة، أو صدى للتلميح نفسه.
+ * بدون مقاطع (استجابة قديمة) يعاد النص كما هو بعد فحص صدى التلميح.
+ */
+function cleanTranscript(data, prompt) {
+  const segs = Array.isArray(data && data.segments) ? data.segments : null;
+  let text;
+  if (segs && segs.length) {
+    const kept = segs.filter((sg) => {
+      if (typeof sg.no_speech_prob === 'number' && sg.no_speech_prob > 0.6 &&
+          (typeof sg.avg_logprob !== 'number' || sg.avg_logprob < -0.5)) return false;
+      if (typeof sg.avg_logprob === 'number' && sg.avg_logprob < -1.4) return false;
+      if (typeof sg.compression_ratio === 'number' && sg.compression_ratio > 2.6) return false;
+      return true;
+    });
+    text = kept.map((sg) => String(sg.text || '').trim()).filter(Boolean).join(' ').trim();
+  } else {
+    text = String((data && data.text) || '').trim();
+  }
+  if (prompt && text) {
+    const norm = (v) => v.replace(/[^\p{L}\p{N}]/gu, '');
+    const t = norm(text);
+    const pr = norm(prompt);
+    // صدى التلميح كاملًا (أو أغلبه) ليس كلام مستخدم
+    if (t.length >= 12 && pr.includes(t)) return '';
+  }
+  return text;
 }
 
 /** ينظّف تلميح التعرف على الكلام: حروف وأرقام ومسافات وفواصل فقط، وبطول محدود. */
@@ -542,7 +575,8 @@ function createServer(cfg = loadConfig()) {
         if (audio.length < 2000) return sendJson(res, 400, { error: 'invalid_audio' });
         try {
           const hint = decodeHintHeader(req.headers['x-mosaedi-hint']);
-          return sendJson(res, 200, { text: await transcribe(cfg, audio, hint, cfg.requestTimeoutMs) });
+          const purpose = String(req.headers['x-mosaedi-purpose'] || '').trim().toLowerCase().slice(0, 16);
+          return sendJson(res, 200, { text: await transcribe(cfg, audio, hint, cfg.requestTimeoutMs, purpose) });
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[stt]', e.message);
@@ -561,7 +595,7 @@ function createServer(cfg = loadConfig()) {
   return server;
 }
 
-module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, parseCombined, combinedPromptFor, systemPromptFor, cleanHint, buildSttPrompt, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT };
+module.exports = { createServer, loadConfig, sanitizeMessages, parseModelOutput, parseIntent, parseCombined, combinedPromptFor, systemPromptFor, cleanHint, buildSttPrompt, cleanTranscript, decodeHintHeader, rateLimitKey, SYSTEM_PROMPT, INTENT_PROMPT };
 
 if (require.main === module) {
   const cfg = loadConfig();
