@@ -329,7 +329,11 @@ object WakeVerify {
             val enoughSpeech = voicedChunks >= 12 // 240ms كلام فعلي
             val ended = trailingSilence >= 16 // 320ms صمت بعد الكلام
             val longEnough = segmentChunks >= 90 // 1.8s: اسم+أمر في نفس واحد
-            if (!emittedForSegment && precededBySilence && enoughSpeech && (ended || longEnough)) {
+            // مقطع انتهى بعد أكثر من ٣ ثوانٍ كلام محادثة/تلفاز لا مناداة قصيرة
+            val plausibleLength = !ended || segmentChunks <= 150
+            if (!emittedForSegment && precededBySilence && enoughSpeech && plausibleLength &&
+                (ended || longEnough)
+            ) {
                 emittedForSegment = true
                 val length = segmentChunks
                 if (ended) finishSegment()
@@ -345,16 +349,23 @@ object WakeVerify {
         }
     }
 
+    const val MAX_VERIFICATIONS_PER_MINUTE = 6
+
     class CandidateThrottle {
         private var lastVerifyAt = 0L
         private var consecutiveRejects = 0
         private var cooldownUntil = 0L
+        private val recent = ArrayDeque<Long>()
 
         @Synchronized
         fun shouldVerify(nowMs: Long): Boolean {
             if (nowMs < cooldownUntil) return false
             if (nowMs - lastVerifyAt < MIN_CANDIDATE_INTERVAL_MS) return false
+            // سقف منزلق: غرفة فيها كلام متواصل لا ترسل كل مقطع للسحابة
+            while (recent.isNotEmpty() && nowMs - recent.first() > 60_000L) recent.removeFirst()
+            if (recent.size >= MAX_VERIFICATIONS_PER_MINUTE) return false
             lastVerifyAt = nowMs
+            recent.addLast(nowMs)
             return true
         }
 

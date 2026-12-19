@@ -799,7 +799,21 @@ class MosaediAccessibilityService : AccessibilityService() {
         return titles.sortedBy { it.second.top }
     }
 
+    /** أزرار مشغّل الفيديو بمطابقة تامة (لا «تشغيل» داخل عنوان نتيجة) = صفحة مشاهدة قديمة. */
+    private fun looksLikeWatchScreen(root: AccessibilityNodeInfo): Boolean {
+        val exact = setOf(
+            "ايقاف مؤقت", "pause", "تصغير", "minimize", "الشاشه الكامله", "full screen",
+            "enter full screen", "تشغيل تلقائي", "autoplay"
+        )
+        return collectNodes(root).any { node ->
+            node.isVisibleToUser && rawLabels(node).any { raw -> LocalCommands.normalize(raw) in exact }
+        }
+    }
+
     private fun youtubeResults(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        // صفحة النتائج الجديدة لم تُحمَّل بعد؛ نقر أي شيء الآن يعيد تشغيل المقطع السابق
+        if (now - ytStartedAt < 1_800L) return
+        if (now - ytStartedAt < 9_000L && looksLikeWatchScreen(root)) return
         val cards = youtubeCards(root)
             .filter { TitleMatching.normalizeName(it.second.label) !in ytBlacklist }
         val candidates = cards.map { it.second }
@@ -1260,6 +1274,9 @@ class MosaediAccessibilityService : AccessibilityService() {
 
         @Volatile var instance: MosaediAccessibilityService? = null
             private set
+
+        /** هل مهمة أتمتة (واتساب/يوتيوب) جارية؟ يستعمله المساعد لتأخير الأمر التالي في سلسلة. */
+        fun hasActiveTask(): Boolean = instance?.spec != null || pendingSpec != null
         @Volatile private var pendingSpec: Pair<A11yTaskSpec, Long>? = null
 
         /**

@@ -24,6 +24,99 @@ object CommandParser {
             .map { Tok(it, LocalCommands.normalize(it).replace(" ", "")) }
             .filter { it.norm.isNotEmpty() }
 
+    // ───────────── اسم المساعد داخل الكلام ─────────────
+
+    /** هل هذه الكلمة (مطبّعة) هي اسم المساعد أو صيغة قريبة («مساعد»، «المساعد»)؟ */
+    private fun isNameTok(normTok: String, assistantName: String): Boolean {
+        if (normTok.isEmpty()) return false
+        val nameN = n1(assistantName).replace(" ", "")
+        if (nameN.isEmpty()) return false
+        val t = if (normTok.length > 3 && normTok.startsWith("ال")) normTok.substring(2) else normTok
+        if (t == nameN) return true
+        // «مساعدي» ↔ «مساعد»: حذف ياء/هاء/تاء النسبة الأخيرة
+        val core = if (nameN.length > 3 && (nameN.last() == 'ي' || nameN.last() == 'ه' || nameN.last() == 'ة')) nameN.dropLast(1) else nameN
+        if (t == core || t == core + "ي" || t == core + "ه") return true
+        return WakeVerify.matchesName(normTok, assistantName).accepted
+    }
+
+    /** هل يبدأ الكلام باسم المساعد (مع «يا» اختيارية)؟ */
+    fun startsWithAssistantName(text: String, assistantName: String): Boolean =
+        stripAssistantName(text, assistantName) != text.trim()
+
+    /**
+     * يحذف نداء المساعد من أول الكلام أو آخره («يا مساعدي كم الساعة»،
+     * «اتصل برؤى يا مساعد»). لولا ذلك دخلت كلمة «مساعد» في اسم جهة الاتصال
+     * أو نص البحث فيُبحث عن شخص اسمه «مساعد».
+     */
+    fun stripAssistantName(text: String, assistantName: String): String {
+        var toks = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (toks.isEmpty()) return ""
+        fun nrm(t: String) = LocalCommands.normalize(t).replace(" ", "")
+        // أول الكلام: ["يا"] + الاسم
+        var changed = true
+        while (changed && toks.isNotEmpty()) {
+            changed = false
+            val a = nrm(toks[0])
+            if (a == "يا" && toks.size >= 2 && isNameTok(nrm(toks[1]), assistantName)) {
+                toks = toks.drop(2); changed = true
+            } else if (a.startsWith("يا") && a.length > 4 && isNameTok(a.substring(2), assistantName)) {
+                toks = toks.drop(1); changed = true
+            } else if (isNameTok(a, assistantName)) {
+                toks = toks.drop(1); changed = true
+            }
+        }
+        // آخر الكلام
+        if (toks.size >= 2) {
+            val last = nrm(toks.last())
+            val prev = nrm(toks[toks.size - 2])
+            if (isNameTok(last, assistantName)) {
+                toks = if (prev == "يا" && toks.size >= 3) toks.dropLast(2) else toks.dropLast(1)
+            }
+        }
+        return toks.joinToString(" ")
+    }
+
+    // ───────────── أوامر متتالية في جملة واحدة ─────────────
+
+    private val SEQ_CONNECTORS: List<List<String>> = listOf(
+        listOf("و", "بعد", "ذلك"), listOf("و", "بعد", "كده"), listOf("و", "بعد", "كدا"),
+        listOf("و", "بعدها"), listOf("و", "بعدين"), listOf("و", "بعد", "هيك"),
+        listOf("وبعد", "ذلك"), listOf("وبعد", "كده"), listOf("وبعد", "كدا"), listOf("وبعد", "هيك"),
+        listOf("بعد", "ذلك"), listOf("بعد", "كده"), listOf("بعد", "كدا"), listOf("بعد", "هيك"),
+        listOf("وبعدها"), listOf("بعدها"), listOf("وبعدين"), listOf("بعدين"), listOf("ثم"), listOf("وثم")
+    ).map { c -> c.map { n1(it).replace(" ", "") } }
+
+    /**
+     * يقسم «اتصل على رؤى بالواتس وبعدها كم الساعة» إلى أمرين يُنفَّذان بالترتيب.
+     * لا يقسم إلا عند رابط تسلسل صريح (وبعدها/بعدين/ثم…) وبعده أمر مفهوم
+     * فعلًا، حتى لا يُقطع نص رسالة أو اسم أغنية عشوائيًا.
+     */
+    fun splitCompound(text: String): List<String> {
+        val toks = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (toks.size < 3) return listOf(text.trim())
+        val norms = toks.map { LocalCommands.normalize(it).replace(" ", "") }
+        val parts = ArrayList<String>()
+        var start = 0
+        var i = 1
+        while (i < toks.size) {
+            val conn = SEQ_CONNECTORS.firstOrNull { c ->
+                i + c.size <= toks.size && c.indices.all { norms[i + it] == c[it] }
+            }
+            if (conn != null && i > start) {
+                val rest = toks.drop(i + conn.size).joinToString(" ")
+                if (rest.isNotBlank() && CommandIsolation.isFreshCommand(rest)) {
+                    parts.add(toks.subList(start, i).joinToString(" "))
+                    start = i + conn.size
+                    i = start + 1
+                    continue
+                }
+            }
+            i++
+        }
+        parts.add(toks.subList(start, toks.size).joinToString(" "))
+        return parts.filter { it.isNotBlank() }.ifEmpty { listOf(text.trim()) }
+    }
+
     /**
      * تصحيح أخطاء تعرف صوتي متوقعة في طلب تشغيل، وحذف ذيل تعليمة
      * «تخطي الإعلان» من نص البحث (هي تعليمة لنا لا جزء من اسم الأغنية).

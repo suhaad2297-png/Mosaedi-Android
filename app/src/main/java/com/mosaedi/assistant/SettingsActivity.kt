@@ -52,6 +52,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     private var wakeSamples = ArrayList<WakeWord.Template>()
     private var wakeEnrolling = false
     private var wakeTesting = false
+    private var wakeTestWaitingTts = false
     private var wakeTestResult: TextView? = null
     private var developerMode = false
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -534,16 +535,32 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
             return
         }
         wakeTesting = true
+        wakeTestWaitingTts = true
         ScreenOnService.pauseWake(this)
         wakeTestResult?.text = "أسمعك الحين… قول «${prefs.assistantName}» بصوتك الطبيعي."
-        tts.speak("قول ${prefs.assistantName} بصوتك الطبيعي", prefs.speechRate, prefs.pitch)
+        tts.speak("قول ${prefs.assistantName}", prefs.speechRate, prefs.pitch)
+        // التسجيل يبدأ عند انتهاء النطق (onSpeakDone) حتى لا يلتقط صوت المساعد
+        // نفسه؛ مؤقّت احتياطي إن لم يصل إشعار الانتهاء.
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            if (wakeTesting) {
-                if (wakeRecorder == null) wakeRecorder = WavRecorder(this)
-                wakeRecorder?.start(1_200L, normalizeGain = false)
-            }
-        }, 1_600L)
+            beginWakeTestRecording()
+        }, 4_500L)
         refreshWizard()
+    }
+
+    private fun beginWakeTestRecording() {
+        if (!wakeTesting || !wakeTestWaitingTts) return
+        wakeTestWaitingTts = false
+        try {
+            if (wakeRecorder == null) wakeRecorder = WavRecorder(this)
+            wakeRecorder?.start(1_800L, normalizeGain = false, maxMs = 5_000L)
+        } catch (t: Throwable) {
+            wakeTesting = false
+            val msg = "تعذر بدء تسجيل الاختبار: ${t.message ?: t.javaClass.simpleName}"
+            wakeTestResult?.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            ScreenOnService.resumeWake(this)
+            refreshAll()
+        }
     }
 
     override fun onRecordingStarted() {}
@@ -587,7 +604,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                                 WakeVerify.wavFromPcm(pcm), hint = "",
                                 deviceId = prefs.deviceId,
                                 connectTimeoutMs = WakeVerify.VERIFY_CONNECT_TIMEOUT_MS,
-                                readTimeoutMs = WakeVerify.VERIFY_READ_TIMEOUT_MS
+                                readTimeoutMs = WakeVerify.VERIFY_READ_TIMEOUT_MS,
+                                purpose = "wake"
                             )
                             stage2Available = true
                             val match = WakeVerify.matchesName(stage2Text, prefs.assistantName)
@@ -604,7 +622,9 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                     val outcome = WakeLoopHealth.testOutcome(
                         r.keyword, stage2Available, stage2Accepted, stage2Reason
                     )
-                    val stage1 = if (r.keyword.isNotEmpty())
+                    val stage1 = if (r.rejectReason.startsWith("المحرك المحلي غير متوفر"))
+                        "المرحلة الأولى (محلي): غير متوفرة؛ ${r.rejectReason}"
+                    else if (r.keyword.isNotEmpty())
                         "المرحلة الأولى (sherpa): رشّحت بصيغة ${r.keyword} في تمريرة ${r.pass}"
                     else
                         "المرحلة الأولى (sherpa): لم تطابق أي صيغة محملة"
@@ -623,8 +643,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                         "ما نجح الاختبار. ${outcome.reason}. $stage1. $stage2. $detail " +
                             "لا تعيد أي تسجيل؛ أرسل صورة التشخيص كاملة."
                     }
-                } catch (e: Exception) {
-                    "تعذر تحميل محرك كلمة التنبيه للاختبار: ${e.message}. أرسل صورة التشخيص كاملة."
+                } catch (t: Throwable) {
+                    "تعذر إكمال اختبار كلمة التنبيه: ${t.message ?: t.javaClass.simpleName}. أرسل صورة التشخيص كاملة."
                 }
                 runOnUiThread {
                     BackgroundAssistant.Diagnostics.lastTest = result
@@ -917,7 +937,13 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     }
 
     override fun onSpeakStart() {}
-    override fun onSpeakDone() {}
+    override fun onSpeakDone() {
+        if (wakeTesting && wakeTestWaitingTts) {
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                beginWakeTestRecording()
+            }, 350L)
+        }
+    }
     override fun onVolumeTooLow() {
         voiceStatus.text = "مستوى الصوت مكتوم؛ ارفع صوت الوسائط لتسمع النطق."
     }

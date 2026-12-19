@@ -392,7 +392,11 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
                 )
             )
         }
-        start(Intent(Intent.ACTION_VIEW, url).setPackage(YOUTUBE_PACKAGE))
+        // CLEAR_TASK: مهمة يوتيوب جديدة نظيفة؛ لا تبقى صفحة المقطع السابق فتُنقر وتعاد
+        start(
+            Intent(Intent.ACTION_VIEW, url).setPackage(YOUTUBE_PACKAGE)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        )
         return Outcome(
             if (auto) "أبحث في يوتيوب عن $q وسأختار نتيجة مطابقة للعنوان، لا أول نتيجة."
             else "فتحت نتائج $q في يوتيوب. بدون خدمة الوصول لن أختار مقطعًا تلقائيًا."

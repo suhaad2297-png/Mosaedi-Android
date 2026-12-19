@@ -197,7 +197,8 @@ object AiClient {
     /** يرسل تسجيلًا صوتيًا (WAV) إلى الخادم ليحوّله إلى نص عربي. التلميح في ترويسة، لا في الرابط. */
     fun transcribe(
         baseUrl: String, token: String, wav: ByteArray, hint: String = "", deviceId: String = "",
-        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS, readTimeoutMs: Int = CHAT_READ_TIMEOUT_MS
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS, readTimeoutMs: Int = CHAT_READ_TIMEOUT_MS,
+        purpose: String = ""
     ): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
         var conn: HttpURLConnection? = null
@@ -210,6 +211,7 @@ object AiClient {
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "audio/wav")
                 hintHeaderValue(hint)?.let { setRequestProperty(HINT_HEADER, it) }
+                if (purpose.isNotBlank()) setRequestProperty("x-mosaedi-purpose", purpose.trim())
                 if (deviceId.isNotBlank()) setRequestProperty(DEVICE_HEADER, deviceId.trim())
                 if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 setFixedLengthStreamingMode(wav.size)

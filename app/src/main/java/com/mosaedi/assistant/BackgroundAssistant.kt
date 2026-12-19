@@ -98,6 +98,9 @@ class BackgroundAssistant(
     private var pendingPlan: ActionExecutor.Plan? = null
     private var pendingPlanExpiresAt = 0L
     private var pendingOpenChatContact: String? = null
+    /** أوامر متتابعة في جملة واحدة («اتصل بفلان وبعدها كم الساعة»): تُنفَّذ بالدور. */
+    private val queuedCommands = ArrayDeque<String>()
+    private var queueDrainToken = 0
     private val sessionGate = SessionGate()
     private var sessionSeq = 0L
     private var recordingSessionId = 0L
@@ -314,6 +317,8 @@ class BackgroundAssistant(
         pendingPlan = null
         pendingPlanExpiresAt = 0L
         pendingOpenChatContact = null
+        queuedCommands.clear()
+        queueDrainToken++
         noSpeechRetries = 0
         if (closedId != 0L) Diagnostics.recordSession(closedId, reason, "أُغلقت وصُفّر سياقها")
     }
@@ -379,16 +384,14 @@ class BackgroundAssistant(
         }
         // محرك sherpa-onnx: يُبنى مرة في الحلقة ويُغذّى بثًا مستمرًا؛
         // لا عيّنات ولا بوابات نقر ترفض الصوت الحقيقي قبل الدرجة.
-        val detector = try {
-            SherpaWakeEngine.create(appContext, prefs.assistantName)
-        } catch (e: Exception) {
-            Diagnostics.loopError = "تعذر تحميل محرك كلمة التنبيه: ${e.message}"
-            Diagnostics.lastRejectReason = Diagnostics.loopError
-            DebugLog.add(appContext, "wake", Diagnostics.loopError)
-            return false
+        val detector: WakeDetector = SherpaWakeEngine.createOrFallback(appContext, prefs.assistantName)
+        if (detector is CloudOnlyDetector) {
+            // لا نقتل الحلقة: مقاطع الكلام + تحقق Whisper تعمل بدون النموذج المحلي
+            Diagnostics.lastRejectReason = "المحرك المحلي غير متوفر (${detector.reason}); تحقق سحابي فقط"
+            DebugLog.add(appContext, "wake", Diagnostics.lastRejectReason)
         }
         if (gen == wakeGeneration) {
-            Diagnostics.publishEngineLoaded(gen, detector.keywordLines)
+            Diagnostics.publishEngineLoaded(gen, detector.keywordLines, detector.engineLabel)
             Diagnostics.lastThreshold = SherpaWakeEngine.THRESHOLD.toDouble()
         }
         // MIC أولًا كما في تسجيل العيّنات (WavRecorder): اختلاف مصدر الصوت
@@ -632,7 +635,8 @@ class BackgroundAssistant(
                     WakeVerify.wavFromPcm(clip),
                     hint = "", deviceId = prefs.deviceId,
                     connectTimeoutMs = WakeVerify.VERIFY_CONNECT_TIMEOUT_MS,
-                    readTimeoutMs = WakeVerify.VERIFY_READ_TIMEOUT_MS
+                    readTimeoutMs = WakeVerify.VERIFY_READ_TIMEOUT_MS,
+                    purpose = "wake"
                 )
                 val elapsed = System.currentTimeMillis() - startedAt
                 Diagnostics.lastVerifyMs = elapsed
@@ -806,7 +810,8 @@ class BackgroundAssistant(
             pendingPreRollPcm = null
             recorder.start(
                 SpeechEndpoint.requiredSilenceMs(prefs.silenceStopMs),
-                maxMs = WakeVerify.COMMAND_MAX_MS,
+                // أمر عادي ١٢ ثانية؛ نص رسالة طويل فقط ٢٠ (ضجيج الغرفة لا يمدّ التسجيل)
+                maxMs = if (dialogueState?.step == DialogueStep.NEED_TEXT) WakeVerify.COMMAND_MAX_MS else 12_000L,
                 preRollPcm = preRoll
             )
         } else if (voice.isAvailable()) {
@@ -931,7 +936,44 @@ class BackgroundAssistant(
         return peak >= 220 && rms >= 45.0 && voiced.toDouble() / pcm.size >= 0.04
     }
 
+    /**
+     * ينفّذ الأمر التالي من السلسلة داخل الجلسة نفسها بعد انتهاء الأول: يُصفَّر
+     * الحوار والتأكيد المعلّق فقط، وينتظر خدمة الوصول حتى تنتهي مهمتها
+     * (اتصال/رسالة/يوتيوب) حتى لا يتداخل أمران على الشاشة.
+     */
+    private fun drainQueuedCommand(): Boolean {
+        val next = queuedCommands.removeFirstOrNull() ?: return false
+        dialogueState = null
+        pendingPlan = null
+        pendingPlanExpiresAt = 0L
+        pendingOpenChatContact = null
+        followUpUntilMs = 0L
+        afterSpeak = null
+        afterSpeakSessionId = 0L
+        speechCallbackSeq++
+        noSpeechRetries = 0
+        machine.force(AssistantStateMachine.State.THINKING, "queued-command")
+        val token = ++queueDrainToken
+        main.postDelayed({
+            pollQueuedCommand(next, sessionSeq, token, System.currentTimeMillis())
+        }, 600L)
+        return true
+    }
+
+    private fun pollQueuedCommand(next: String, seq: Long, token: Int, startedAt: Long) {
+        if (token != queueDrainToken || !sessionGate.isCurrent(seq)) return
+        val waited = System.currentTimeMillis() - startedAt
+        if ((MosaediAccessibilityService.hasActiveTask() || ttsSpeaking) && waited < 30_000L) {
+            main.postDelayed({ pollQueuedCommand(next, seq, token, startedAt) }, 400L)
+            return
+        }
+        handleText(next)
+    }
+
     private fun backToWake() {
+        if (queuedCommands.isNotEmpty() && sessionSeq != 0L && sessionGate.isCurrent(sessionSeq) &&
+            drainQueuedCommand()
+        ) return
         // إغلاق كامل: لا متابعة ولا حوار ولا تأكيد يبقى يستمع لخلفية بعدها
         resetSessionContext("done")
         if (prefs.wakeWordEnabled && prefs.autoStart) {
@@ -950,8 +992,32 @@ class BackgroundAssistant(
 
     // ───────────────────────── فهم الأمر وتنفيذه ─────────────────────────
 
-    private fun handleText(text: String) {
-        DebugLog.add(appContext, "أمر", "طول=${text.length}")
+    private fun handleText(rawText: String) {
+        DebugLog.add(appContext, "أمر", "طول=${rawText.length}")
+        // اسم المساعد ليس جزءًا من الأمر: «مساعدي اتصل على رؤى» كان يُقرأ
+        // «مساعد» اسم جهة اتصال فيقول لا يوجد شخص بهذا الاسم.
+        val calledByName = CommandParser.startsWithAssistantName(rawText, prefs.assistantName)
+        val text = CommandParser.stripAssistantName(rawText, prefs.assistantName)
+        val pendingAtStart = dialogueState != null || pendingPlan != null || pendingOpenChatContact != null
+        if (text.isBlank()) {
+            if (pendingAtStart) {
+                machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "name-only")
+                startFollowUp()
+            } else backToWake()
+            return
+        }
+        // أوامر متتابعة: الأول الآن والباقي بالدور. لا تقسيم داخل نص رسالة
+        // مطلوب كتابته، ولا لرسالة نصها ضمن الجملة نفسها.
+        if (dialogueState?.step != DialogueStep.NEED_TEXT) {
+            val parts = CommandParser.splitCompound(text)
+            val firstIntent = if (parts.size > 1) CommandParser.parseIntent(parts.first()) else null
+            val firstIsMessageBody = firstIntent is LocalIntent.SendMessage && !firstIntent.text.isNullOrBlank()
+            if (parts.size > 1 && !firstIsMessageBody) {
+                queuedCommands.addAll(0, parts.drop(1))
+                handleText(parts.first())
+                return
+            }
+        }
         val normalizedAll = LocalCommands.normalize(text)
         // إلغاء فوري قبل أي تأكيد أو حوار أو تنفيذ
         val hasContextEarly = dialogueState != null || pendingPlan != null || pendingOpenChatContact != null
@@ -997,6 +1063,31 @@ class BackgroundAssistant(
             localKind == LocalCommands.Kind.DATE ||
             localKind == LocalCommands.Kind.BATTERY
         ) {
+            val st = dialogueState
+            val pp = pendingPlan
+            val midMessage = st?.step == DialogueStep.NEED_TEXT
+            if (!midMessage && (st != null || pp != null)) {
+                // سؤال سريع أثناء طلب معلّق: نجيب ثم نعيد السؤال بدل إسقاط الطلب
+                val answer = localReply(localKind)
+                if (st != null) {
+                    val re = ConversationDialogue.tick(st, System.currentTimeMillis())
+                    val q = re.prompt
+                    if (re.effect is DialogueEffect.Ask && q != null) {
+                        dialogueState = re.state
+                        speakThen("$answer. نرجع لطلبك. $q") {
+                            machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "dialogue-resume")
+                            startFollowUp()
+                        }
+                        return
+                    }
+                } else if (pp != null) {
+                    speakThen("$answer. نرجع لطلبك. " + pp.confirmText) {
+                        machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "confirm-resume")
+                        startFollowUp()
+                    }
+                    return
+                }
+            }
             dialogueState = null
             pendingPlan = null
             speakThen(localReply(localKind)) { backToWake() }
@@ -1013,8 +1104,6 @@ class BackgroundAssistant(
             dialogueState?.step == DialogueStep.CONFIRM_MAYBE) &&
             Confirmation.parseDetailed(effectiveText) != Confirmation.ConfirmAnswer.UNKNOWN
         if (hasPendingContext && !confirmationAnswer) {
-            val calledByName = normalizedAll.startsWith("$nameNorm ") ||
-                normalizedAll.startsWith("يا $nameNorm ")
             val inMessageText = dialogueState?.step == DialogueStep.NEED_TEXT
             if (calledByName || (!inMessageText && CommandIsolation.isFreshCommand(stripped))) {
                 dialogueState = null
@@ -1356,7 +1445,24 @@ class BackgroundAssistant(
                 main.post {
                     if (!sessionGate.isCurrent(seq)) return@post
                     val action = result.action
-                    if (action != null) startAction(action)
+                    if (action != null) {
+                        // أمر لم يفهمه المحلل المحلي فاقترحه الذكاء: لا تشغيل ولا فتح بلا موافقة منطوقة
+                        if (action.type == ActionExecutor.TYPE_PLAY_MEDIA ||
+                            action.type == ActionExecutor.TYPE_OPEN_APP
+                        ) {
+                            val what = if (action.type == ActionExecutor.TYPE_PLAY_MEDIA)
+                                "تشغيل ${action.text}" else "فتح ${action.app}"
+                            val plan = ActionExecutor.Plan(
+                                action, null, "فهمت إنك تبي $what. أنفّذ؟ قول نعم أو لا."
+                            )
+                            pendingPlan = plan
+                            pendingPlanExpiresAt = System.currentTimeMillis() + 45_000L
+                            speakThen(plan.confirmText) {
+                                machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "ai-confirm")
+                                startFollowUp()
+                            }
+                        } else startAction(action)
+                    }
                     else speakThen(result.reply) { backToWake() }
                 }
             } catch (e: AiException) {
@@ -1581,12 +1687,13 @@ class BackgroundAssistant(
         }
 
         @Synchronized
-        fun publishEngineLoaded(generation: Int, keywordLines: List<String>) {
+        fun publishEngineLoaded(generation: Int, keywordLines: List<String>, label: String = SherpaWakeEngine.ENGINE_NAME) {
             if (generation != loopGeneration) return
-            engineName = SherpaWakeEngine.ENGINE_NAME
-            keywordLoaded = keywordLines.joinToString(" | ")
-            templatesInLoop = keywordLines.size
-            engineLoaded = keywordLines.isNotEmpty()
+            engineName = label
+            // كاشف سحابي فقط: لا صيغ محلية، لكن الحلقة سليمة وتعمل بمقاطع الكلام + Whisper
+            keywordLoaded = if (keywordLines.isEmpty()) "تحقق سحابي بالاسم" else keywordLines.joinToString(" | ")
+            templatesInLoop = maxOf(1, keywordLines.size)
+            engineLoaded = true
         }
 
         @Synchronized

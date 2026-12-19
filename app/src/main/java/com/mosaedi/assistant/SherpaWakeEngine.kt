@@ -19,6 +19,24 @@ import java.io.File
  * لاتينية («نوره» ← NOORA) وتُبنى منه صيغ كلمات مفتاحية متعددة.
  * الأسماء ذات الأصوات العربية الخاصة (ع/ح/خ/ق) أضعف تمثيلًا.
  */
+/** واجهة الكاشف المحلي؛ تسمح بالرجوع للتحقق السحابي إن غابت ملفات النموذج. */
+interface WakeDetector {
+    val keywordLines: List<String>
+    val engineLabel: String
+    fun feed(pcm: ShortArray, count: Int = pcm.size): String
+    fun reset()
+    fun release()
+}
+
+/** بديل بلا نموذج محلي: لا يكتشف شيئًا، فتعتمد الحلقة على مقاطع الكلام + تحقق Whisper. */
+class CloudOnlyDetector(val reason: String) : WakeDetector {
+    override val keywordLines: List<String> = emptyList()
+    override val engineLabel: String = "تحقق سحابي فقط (النموذج المحلي غير متوفر)"
+    override fun feed(pcm: ShortArray, count: Int): String = ""
+    override fun reset() {}
+    override fun release() {}
+}
+
 object SherpaWakeEngine {
     const val ENGINE_NAME = "sherpa-onnx KWS Zipformer 3.3M int8 (محلي)"
     // قياس محلي 2026-12-13 بالنموذج نفسه وصوت عربي مولّد: عند 1.5/0.25
@@ -143,16 +161,17 @@ object SherpaWakeEngine {
 
     class Detector internal constructor(
         private val spotter: KeywordSpotter,
-        val keywordLines: List<String>,
+        override val keywordLines: List<String>,
         val latinName: String
-    ) {
+    ) : WakeDetector {
+        override val engineLabel: String = ENGINE_NAME
         private var stream: OnlineStream = spotter.createStream()
         @Volatile var lastKeyword: String = ""
             private set
 
         /** يغذّي مقطعًا ويعيد الكلمة المكتشفة أو فارغًا. */
         @Synchronized
-        fun feed(pcm: ShortArray, count: Int = pcm.size): String {
+        override fun feed(pcm: ShortArray, count: Int): String {
             val samples = FloatArray(count) { pcm[it] / 32768f }
             stream.acceptWaveform(samples, WakeWord.SAMPLE_RATE)
             var found = ""
@@ -169,15 +188,41 @@ object SherpaWakeEngine {
         }
 
         @Synchronized
-        fun reset() {
+        override fun reset() {
             try { stream.release() } catch (e: Exception) { /* تجاهل */ }
             stream = spotter.createStream()
         }
 
         @Synchronized
-        fun release() {
+        override fun release() {
             try { stream.release() } catch (e: Exception) { /* تجاهل */ }
             try { spotter.release() } catch (e: Exception) { /* تجاهل */ }
+        }
+    }
+
+    @Volatile private var unavailableReason: String? = null
+
+    /** سبب عدم توفر المحرك المحلي (ملفات نموذج أو مكتبة native ناقصة) أو null. */
+    fun unavailableReason(): String? = unavailableReason
+
+    /**
+     * يبني الكاشف المحلي، وعند أي فشل (بما فيه UnsatisfiedLinkError وهو Error
+     * لا Exception) يعيد كاشفًا سحابيًا فقط بدل إسقاط الحلقة كلها.
+     */
+    fun createOrFallback(context: Context, assistantName: String): WakeDetector {
+        unavailableReason?.let { return CloudOnlyDetector(it) }
+        return try {
+            create(context, assistantName)
+        } catch (t: Throwable) {
+            val why = when (t) {
+                is UnsatisfiedLinkError, is NoClassDefFoundError, is ExceptionInInitializerError ->
+                    "مكتبة sherpa-onnx native غير موجودة في التطبيق"
+                is java.io.FileNotFoundException -> "ملفات نموذج كلمة التنبيه غير موجودة في assets/kws"
+                else -> t.message ?: t.javaClass.simpleName
+            }
+            // أخطاء الملفات/المكتبة دائمة؛ لا نعيد المحاولة كل دورة
+            if (t is Error || t is java.io.FileNotFoundException) unavailableReason = why
+            CloudOnlyDetector(why)
         }
     }
 
@@ -281,7 +326,15 @@ object SherpaWakeEngine {
     fun testPcm(context: Context, assistantName: String, pcm: ShortArray): TestResult {
         val (peak, rms, voiced) = audioStats(pcm)
         val durationMs = pcm.size * 1000L / WakeWord.SAMPLE_RATE
-        val detector = create(context, assistantName)
+        val detector = try {
+            create(context, assistantName)
+        } catch (t: Throwable) {
+            // النموذج المحلي غير متوفر: لا نفشل الاختبار كله، فالمرحلة السحابية مستقلة
+            return TestResult(
+                "", durationMs, peak, rms, voiced, emptyList(), "",
+                "المحرك المحلي غير متوفر (${t.message ?: t.javaClass.simpleName}); يُعتمد التحقق السحابي"
+            )
+        }
         try {
             val loaded = detector.keywordLines.map { it.substringAfter('@') }
             var kw = runPass(detector, pcm)

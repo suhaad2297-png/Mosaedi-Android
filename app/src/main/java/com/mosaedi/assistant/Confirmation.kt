@@ -531,7 +531,12 @@ object ConversationDialogue {
             is LocalIntent.Call -> intent.contact
             is LocalIntent.SendMessage -> intent.contact
             is LocalIntent.OpenChat -> intent.contact
-            else -> raw.trim().trim('؟', '?', '،', ',').ifBlank { null }
+            else -> {
+                val cleaned = raw.trim().trim('؟', '?', '،', ',')
+                val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() && !ContactResolver.isAssistantWord(it) }
+                // جملة طويلة ليست اسمًا (كلام خلفية أو أمر آخر)
+                if (words.isEmpty() || words.size > 5) null else words.joinToString(" ")
+            }
         }
     }
 

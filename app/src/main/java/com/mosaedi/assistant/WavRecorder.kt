@@ -257,7 +257,7 @@ class WavRecorder(private val callback: Callback) {
                         // نهاية الكلام نسبية لمستوى صوت المتحدث نفسه: ضجيج غرفة
                         // ثابت أو صدى لا يُبقي «جاري الاستماع» حتى الحد الأقصى،
                         // وصوت واطٍ لا يُقطع لأن عتبته تنخفض مع مستواه.
-                        val relativeEnd = maxOf(endThreshold, speechLevel * 0.22)
+                        val relativeEnd = maxOf(endThreshold, speechLevel * 0.30)
                         if (rms > relativeEnd) {
                             lastVoicedChunk = chunks - 1
                             silentChunks = 0

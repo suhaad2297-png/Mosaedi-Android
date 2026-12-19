@@ -279,9 +279,20 @@ object ContactResolver {
      * ترتيب نقي للمرشحين. تشابه متقارب (فرق ≤10 وكلاهما قوي) = غموض يُسأل عنه،
      * واسم واحد بأرقام مختلفة = [Resolution.MultipleNumbers] يُسأل عنه.
      */
+    private val ASSISTANT_WORDS = setOf("مساعد", "مساعدي", "المساعد", "مساعدتي", "يامساعدي")
+
+    /** هل الكلمة المنطوقة هي كلمة مناداة المساعد نفسها؟ */
+    fun isAssistantWord(spoken: String): Boolean {
+        val k = key(spoken).replace(" ", "")
+        return k.isNotEmpty() && k in ASSISTANT_WORDS.map { key(it).replace(" ", "") }
+    }
+
     fun rankContacts(contacts: List<ContactChoice>, spoken: String): Resolution {
         // كل صيغ التهجئة الغامضة (جي=j/g، اي=e/i/a) تُجرَّب؛ اختيار صيغة
         // واحدة أولًا كان يجعل «جي إي إن…» لا تصل إلى Jennifer أبدًا.
+        // كلمة المناداة («مساعد/مساعدي») ليست اسم جهة اتصال أبدًا: تسرّبها من
+        // التعرف على الكلام كان يجعل المساعد يبحث عن شخص اسمه «مساعد».
+        if (isAssistantWord(spoken)) return Resolution.NotFound
         val queries = (parseSpelledNameVariants(spoken) + spoken).distinct()
         val scored = contacts.mapNotNull { c ->
             var best = queries.maxOfOrNull { matchScore(c.displayName, it) } ?: 0
@@ -851,11 +862,85 @@ object ContactResolver {
             if (a.length < 2 || b.length < 2) continue
             best = maxOf(best, similarity(a, b))
         }
+        if (best == 0.0) best = phoneticFallback(nameTokens, queryTokens)
         return when {
             best >= 0.8 -> 50 + ((best - 0.8) * 50).toInt()
             best >= 0.6 -> 30 + ((best - 0.6) * 50).toInt()
             else -> 0
         }
+    }
+
+    /**
+     * أسماء قصيرة كثيرة حروف العلة («رؤى» ↔ Ruaa/Roaa) هيكل حروفها الساكنة
+     * حرف واحد فلا تُقارَن بالهيكل. نقارنها بمفتاح صوتي يحتفظ بحروف العلة
+     * مع كلفة منخفضة لاستبدال علّة بعلّة، ويشترط تطابق أول حرف.
+     */
+    private fun phoneticFallback(nameTokens: List<String>, queryTokens: List<String>): Double {
+        val q = phoneticKey(queryTokens.joinToString(""))
+        if (q.length < 3) return 0.0
+        val names = ArrayList<String>()
+        names.add(phoneticKey(nameTokens.joinToString("")))
+        if (queryTokens.size == 1) for (t in nameTokens) names.add(phoneticKey(t))
+        var best = 0.0
+        for (n in names) {
+            if (n.length < 3 || n[0] != q[0]) continue
+            best = maxOf(best, phoneticSimilarity(n, q))
+        }
+        // لا نعتمد على هذا المسار وحده لدرجة «تطابق قوي»
+        return minOf(best, 0.85)
+    }
+
+    private fun isPhoneticVowel(c: Char) = c == 'a' || c == 'u' || c == 'i'
+
+    /** مفتاح صوتي واعٍ بحروف العلة، مشترك بين العربية واللاتينية. */
+    internal fun phoneticKey(word: String): String {
+        val w = word.lowercase(Locale.ROOT)
+        val out = StringBuilder()
+        fun add(c: Char) { if (out.isEmpty() || out[out.length - 1] != c) out.append(c) }
+        var i = 0
+        while (i < w.length) {
+            val ch = w[i]
+            val two = if (i + 1 < w.length) w.substring(i, i + 2) else ""
+            var consumed = 1
+            when {
+                two == "kh" -> { add('x'); consumed = 2 }
+                two == "sh" || two == "ch" -> { add('S'); consumed = 2 }
+                two == "th" || two == "dh" -> { add('T'); consumed = 2 }
+                two == "gh" -> { add('g'); consumed = 2 }
+                two == "ph" -> { add('f'); consumed = 2 }
+                two == "ck" -> { add('k'); consumed = 2 }
+                ch == 'ا' || ch == 'ى' || ch == 'ع' || ch == 'a' -> add('a')
+                ch == 'و' || ch == 'ؤ' || ch == 'o' || ch == 'u' || ch == 'w' -> add('u')
+                ch == 'ي' || ch == 'ئ' || ch == 'e' || ch == 'i' || ch == 'y' -> add('i')
+                (ch == 'ه' || ch == 'ة' || ch == 'h') && i == w.length - 1 && i > 0 -> {}
+                AR_MAP.containsKey(ch) -> add(AR_MAP[ch]!!)
+                LAT_MAP.containsKey(ch) -> add(LAT_MAP[ch]!!)
+            }
+            i += consumed
+        }
+        return out.toString()
+    }
+
+    /** مسافة تحرير موزونة: علّة↔علّة أرخص من أي استبدال آخر. */
+    internal fun phoneticSimilarity(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        val d = Array(a.length + 1) { DoubleArray(b.length + 1) }
+        for (i in 1..a.length) d[i][0] = d[i - 1][0] + (if (isPhoneticVowel(a[i - 1])) 0.5 else 1.0)
+        for (j in 1..b.length) d[0][j] = d[0][j - 1] + (if (isPhoneticVowel(b[j - 1])) 0.5 else 1.0)
+        for (i in 1..a.length) for (j in 1..b.length) {
+            val x = a[i - 1]; val y = b[j - 1]
+            val sub = when {
+                x == y -> 0.0
+                isPhoneticVowel(x) && isPhoneticVowel(y) -> 0.4
+                else -> 1.0
+            }
+            d[i][j] = minOf(
+                d[i - 1][j] + (if (isPhoneticVowel(x)) 0.5 else 1.0),
+                d[i][j - 1] + (if (isPhoneticVowel(y)) 0.5 else 1.0),
+                d[i - 1][j - 1] + sub
+            )
+        }
+        return 1.0 - d[a.length][b.length] / maxOf(a.length, b.length)
     }
 
     /** أسماء من جهات الاتصال تُرسل كتلميح للتعرف على الكلام (عربية ولاتينية). */

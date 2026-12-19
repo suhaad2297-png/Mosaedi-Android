@@ -39,7 +39,7 @@ class AssistantStateMachine(private val clock: () -> Long = { System.currentTime
         fun timeoutMs(state: State): Long = when (state) {
             State.WAKE_LISTENING -> Long.MAX_VALUE // انتظار مقصود
             State.PROMPTING -> 6_000L
-            State.RECORDING -> 12_000L
+            State.RECORDING -> 26_000L
             State.THINKING -> 35_000L
             State.SPEAKING -> 30_000L
             State.AWAITING_ANSWER -> 15_000L
