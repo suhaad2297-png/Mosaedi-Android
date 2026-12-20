@@ -211,7 +211,7 @@ function loadConfig(env = process.env) {
     production,
     trustProxy: env.TRUST_PROXY === 'true' || env.RENDER === 'true',
     maxTokens: Math.trunc(envNumber(env, 'MAX_TOKENS', 700, 1, 4_000)),
-    ratePerMinute: Math.trunc(envNumber(env, 'RATE_PER_MINUTE', 30, 1, 10_000)),
+    ratePerMinute: Math.trunc(envNumber(env, 'RATE_PER_MINUTE', 60, 1, 10_000)),
     upstreamTimeoutMs,
     requestTimeoutMs,
     maxBodyBytes: Math.trunc(envNumber(env, 'MAX_BODY_BYTES', 64 * 1024, 1_024, 1024 * 1024)),
@@ -521,8 +521,10 @@ function createServer(cfg = loadConfig()) {
   }, 60_000);
   sweep.unref();
 
-  function limited(req) {
-    const key = rateLimitKey(cfg, req);
+  function limited(req, bucket = '') {
+    // التحقق الصامت من كلمة التنبيه له حصة مستقلة حتى لا يستهلك حصة الأوامر
+    // والمحادثة فتظهر «طلبات كثيرة» للمستخدم وهو لم يطلب شيئًا.
+    const key = rateLimitKey(cfg, req) + (bucket ? ':' + bucket : '');
     const now = Date.now();
     let e = hits.get(key);
     if (!e || e.reset <= now) { e = { count: 0, reset: now + 60_000 }; hits.set(key, e); }
@@ -567,7 +569,8 @@ function createServer(cfg = loadConfig()) {
       }
       if (req.method === 'POST' && path === '/v1/transcribe') {
         if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
-        if (limited(req)) return sendJson(res, 429, { error: 'rate_limited' });
+        const wakeBucket = String(req.headers['x-mosaedi-purpose'] || '').trim().toLowerCase() === 'wake' ? 'wake' : '';
+        if (limited(req, wakeBucket)) return sendJson(res, 429, { error: 'rate_limited' });
         if (!cfg.groqKey) return sendJson(res, 503, { error: 'stt_not_configured' });
         let audio;
         try { audio = await readBodyBuffer(req, cfg.maxAudioBytes); }
