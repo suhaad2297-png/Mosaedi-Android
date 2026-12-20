@@ -55,6 +55,9 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     private var wakeTestWaitingTts = false
     private var wakeTestResult: TextView? = null
     private var developerMode = false
+    private var safeCheckResult: TextView? = null
+    private var ttsReadyState: Boolean? = null
+    private var ttsArabicState: Boolean? = null
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val runtimePermission = registerForActivityResult(
@@ -165,9 +168,10 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         val action: (() -> Unit)? = null
     )
 
-    /** الواجهة المختصرة افتراضيًا؛ التفاصيل البرمجية خلف زر واحد مغلق. */
+    /** الواجهة المختصرة افتراضيًا؛ التفاصيل البرمجية للمطور فقط في نسخ debug. */
     private fun setAdvancedVisible(show: Boolean) {
-        val vis = if (show) View.VISIBLE else View.GONE
+        val effective = BuildConfig.DEBUG && show
+        val vis = if (effective) View.VISIBLE else View.GONE
         listOf<View>(
             backendUrl.parent as View, appToken.parent as View,
             findViewById(R.id.testAiButton), testResult,
@@ -388,9 +392,48 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         container.addView(Button(this).apply {
             text = if (wakeTesting) "جارٍ الاختبار… قول «${prefs.assistantName}»" else "اختبر كلمة التنبيه الآن"
             minHeight = dp(52)
+            contentDescription = "اختبر كلمة التنبيه الآن"
             setOnClickListener { startWakeTest() }
         })
-        if (developerMode) container.addView(Button(this).apply {
+
+        // زر «هل كل شيء يعمل؟» الصوتي الآمن (متاح في جميع النسخ للمستخدم الكفيف)
+        container.addView(Button(this).apply {
+            text = "هل كل شيء يعمل؟ (فحص صوتي)"
+            contentDescription = "هل كل شيء يعمل؟ يفحص الميكروفون والخدمة والخادم والنطق ويقرأ النتيجة صوتيًا"
+            minHeight = dp(52)
+            setOnClickListener { runSafeVoiceCheck() }
+        })
+        val checkView = TextView(this).apply {
+            text = safeCheckResult?.text ?: ""
+            textSize = 15f
+            visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+            accessibilityLiveRegion = TextView.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        safeCheckResult = checkView
+        container.addView(checkView)
+
+        // إرشاد الإعداد الصوتي للمستخدم الكفيف
+        container.addView(Button(this).apply {
+            text = "اقرأ خطوات الإعداد صوتيًا"
+            contentDescription = "اقرأ خطوات الإعداد الناقصة صوتيًا بالترتيب"
+            minHeight = dp(52)
+            setOnClickListener {
+                val guide = SafeDiagnostics.spokenOnboardingSteps(this@SettingsActivity, prefs)
+                tts.speak(guide, prefs.speechRate, prefs.pitch)
+            }
+        })
+
+        // اختيار صوت النطق العربي
+        container.addView(Button(this).apply {
+            val currentLabel = if (prefs.ttsVoiceName.isBlank()) "تلقائي (أعلى جودة)" else prefs.ttsVoiceName.substringAfterLast('-')
+            text = "اختيار صوت النطق ($currentLabel)"
+            contentDescription = "اختيار صوت النطق العربي من الأصوات المثبتة على الهاتف"
+            minHeight = dp(52)
+            setOnClickListener { showVoicePicker() }
+        })
+
+        if (BuildConfig.DEBUG && developerMode) container.addView(Button(this).apply {
             text = "حدّث تشخيص كلمة التنبيه"
             minHeight = dp(52)
             setOnClickListener { refreshAll() }
@@ -424,7 +467,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                 refreshWizard()
             }
         })
-        if (developerMode) {
+        if (BuildConfig.DEBUG && developerMode) {
         if (tts.chosenVoiceName.isNotEmpty()) {
             container.addView(TextView(this).apply {
                 text = "صوت النطق العربي المستخدم: ${tts.chosenVoiceName}. " +
@@ -478,15 +521,75 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
             setOnClickListener { speakSetupStatus() }
         })
         }
-        container.addView(Button(this).apply {
-            text = if (developerMode) "إخفاء تشخيص المطوّر" else "تشخيص للمطوّر"
-            minHeight = dp(52)
-            setOnClickListener {
-                developerMode = !developerMode
-                setAdvancedVisible(developerMode)
-                refreshWizard()
+        if (BuildConfig.DEBUG) {
+            container.addView(Button(this).apply {
+                text = if (developerMode) "إخفاء تشخيص المطوّر" else "تشخيص للمطوّر"
+                minHeight = dp(52)
+                setOnClickListener {
+                    developerMode = !developerMode
+                    setAdvancedVisible(developerMode)
+                    refreshWizard()
+                }
+            })
+        }
+    }
+
+    /** فحص آمن لا ينهار: يعرض النتيجة ويقرؤها صوتيًا للمستخدم الكفيف. */
+    private fun runSafeVoiceCheck() {
+        saveConnection()
+        safeCheckResult?.apply {
+            visibility = View.VISIBLE
+            text = "جارٍ فحص المساعد…"
+        }
+        executor.execute {
+            val report = try {
+                SafeDiagnostics.runWithNetwork(this, prefs, ttsReadyState, ttsArabicState)
+            } catch (t: Throwable) {
+                SafeDiagnostics.Report(
+                    listOf(SafeDiagnostics.Check("diag", "الفحص", false, "تعذّر إكمال الفحص", "أعد المحاولة."))
+                )
             }
-        })
+            val detail = report.detailText()
+            val spoken = report.spokenSummary()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                safeCheckResult?.apply {
+                    visibility = View.VISIBLE
+                    text = detail
+                }
+                tts.speak(spoken, prefs.speechRate, prefs.pitch)
+            }
+        }
+    }
+
+    /** نافذة اختيار صوت النطق العربي المثبت على الجهاز. */
+    private fun showVoicePicker() {
+        try {
+            val voices = tts.availableArabicVoices()
+            if (voices.isEmpty()) {
+                val msg = "ما لقيت أصوات عربية إضافية. تقدر تنزّل صوت عربي من إعدادات الهاتف."
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                tts.speak(msg, prefs.speechRate, prefs.pitch)
+                return
+            }
+            val labels = (listOf("تلقائي (أعلى جودة متاحة)") + voices.map { it.second }).toTypedArray()
+            val names = listOf("") + voices.map { it.first }
+            val currentIdx = names.indexOf(prefs.ttsVoiceName).coerceAtLeast(0)
+            android.app.AlertDialog.Builder(this)
+                .setTitle("اختيار صوت النطق العربي")
+                .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                    val chosen = names[which]
+                    prefs.ttsVoiceName = chosen
+                    tts.applyPreferredVoice(chosen)
+                    dialog.dismiss()
+                    refreshWizard()
+                    tts.speak("هذا هو الصوت الجديد. كيف تسمعه؟", prefs.speechRate, prefs.pitch)
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "تعذّر عرض قائمة الأصوات.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ───────── تسجيل كلمة التنبيه ─────────
@@ -525,6 +628,9 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         refreshWizard()
     }
 
+    private val wakeTestHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val wakeTestFallback = Runnable { beginWakeTestRecording() }
+
     /** اختبار فوري: يسمع «مساعدي» مرة ويعرض الدرجة والعتبة وسبب الرفض. */
     private fun startWakeTest() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -534,25 +640,26 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
             Toast.makeText(this, "امنح إذن الميكروفون أولًا ثم اختبر كلمة التنبيه", Toast.LENGTH_LONG).show()
             return
         }
+        wakeTestHandler.removeCallbacks(wakeTestFallback)
         wakeTesting = true
         wakeTestWaitingTts = true
         ScreenOnService.pauseWake(this)
-        wakeTestResult?.text = "أسمعك الحين… قول «${prefs.assistantName}» بصوتك الطبيعي."
+        wakeTestResult?.text = "أسمعك الحين… انتظر انتهاء النطق ثم قول «${prefs.assistantName}»."
         tts.speak("قول ${prefs.assistantName}", prefs.speechRate, prefs.pitch)
         // التسجيل يبدأ عند انتهاء النطق (onSpeakDone) حتى لا يلتقط صوت المساعد
         // نفسه؛ مؤقّت احتياطي إن لم يصل إشعار الانتهاء.
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            beginWakeTestRecording()
-        }, 4_500L)
+        wakeTestHandler.postDelayed(wakeTestFallback, 4_500L)
         refreshWizard()
     }
 
     private fun beginWakeTestRecording() {
         if (!wakeTesting || !wakeTestWaitingTts) return
+        wakeTestHandler.removeCallbacks(wakeTestFallback)
         wakeTestWaitingTts = false
+        wakeTestResult?.text = "تحدث الآن… قول «${prefs.assistantName}» بصوتك الطبيعي."
         try {
             if (wakeRecorder == null) wakeRecorder = WavRecorder(this)
-            wakeRecorder?.start(1_800L, normalizeGain = false, maxMs = 5_000L)
+            wakeRecorder?.start(2_000L, normalizeGain = true, maxMs = 6_000L)
         } catch (t: Throwable) {
             wakeTesting = false
             val msg = "تعذر بدء تسجيل الاختبار: ${t.message ?: t.javaClass.simpleName}"
@@ -586,7 +693,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
             // ثم بوابة محلية وWhisper ومطابقة الاسم. لا حكم للمحرك الإنجليزي
             // وحده على كلام واضح، ولا شبكة على خيط الواجهة.
             executor.execute {
-                val result = try {
+                val pair = try {
                     val r = SherpaWakeEngine.testPcm(this, prefs.assistantName, pcm)
                     val gate = WakeVerify.localGate(pcm)
                     var stage2Available = false
@@ -610,18 +717,31 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                             stage2Available = true
                             val match = WakeVerify.matchesName(stage2Text, prefs.assistantName)
                             stage2Accepted = match.accepted
-                            stage2Reason = match.reason
+                            stage2Reason = if (!match.accepted && WakeVerify.isHallucination(stage2Text)) {
+                                "Whisper أعاد عبارة شائعة للصمت/الصوت الضعيف («$stage2Text»)"
+                            } else {
+                                match.reason
+                            }
                         } catch (e: Exception) {
-                            stage2Reason = "تعذر التحقق (${e.javaClass.simpleName})"
+                            stage2Reason = if (e is AiException && e.kind == AiException.Kind.RATE_LIMITED)
+                                "الخادم مشغول بطلبات كثيرة؛ انتظر دقيقة وأعد الاختبار"
+                            else "تعذر التحقق (${e.javaClass.simpleName})"
                         } finally {
                             stage2Ms = System.currentTimeMillis() - startedAt
                         }
                     } else if (gate.pass) {
-                        stage2Reason = "لا خادم أو لا شبكة للمرحلة الثانية"
+                        stage2Reason = if (AiClient.normalizeBaseUrl(prefs.backendUrl) == null)
+                            "رابط الخادم غير مضبوط أو غير صالح؛ أدخله في الإعدادات"
+                        else "لا يوجد اتصال بالإنترنت الآن للمرحلة الثانية"
                     }
                     val outcome = WakeLoopHealth.testOutcome(
                         r.keyword, stage2Available, stage2Accepted, stage2Reason
                     )
+                    val speechMs = (r.voicedRatio * r.durationMs).toLong()
+                    val loudNote = if (r.peak >= 32000)
+                        "الصوت عالٍ جدًا ومقصوص؛ ابتعد قليلًا عن الميكروفون أو خفّض صوتك. " else ""
+                    val audioSummary = loudNote + "مستوى الصوت: ذروة=${r.peak}، RMS=${r.rms.toInt()}، " +
+                        "مدة الكلام=${speechMs}ms من أصل ${r.durationMs}ms"
                     val stage1 = if (r.rejectReason.startsWith("المحرك المحلي غير متوفر"))
                         "المرحلة الأولى (محلي): غير متوفرة؛ ${r.rejectReason}"
                     else if (r.keyword.isNotEmpty())
@@ -633,24 +753,31 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                             "النص «$stage2Text»؛ $stage2Reason" +
                                 if (stage2Ms >= 0) " (${stage2Ms}ms)" else ""
                         else stage2Reason
-                    val detail = "وصل صوت مدته ${r.durationMs}ms، ذروته ${r.peak}، " +
-                        "مستواه RMS=${r.rms.toInt()}، نسبة الكلام ${(r.voicedRatio * 100).toInt()}٪. " +
+                    val detail = "$audioSummary، نسبة الكلام ${(r.voicedRatio * 100).toInt()}٪. " +
                         "الصيغ المحملة: ${r.loadedVariants.joinToString("، ")} " +
                         "(دفع ${SherpaWakeEngine.SCORE}، عتبة ${SherpaWakeEngine.THRESHOLD})."
-                    if (outcome.success) {
+                    val full = if (outcome.success) {
                         "نجح الاختبار بمرحلتين. $stage1. $stage2. $detail جرّبها الحين من خارج التطبيق."
                     } else {
                         "ما نجح الاختبار. ${outcome.reason}. $stage1. $stage2. $detail " +
                             "لا تعيد أي تسجيل؛ أرسل صورة التشخيص كاملة."
                     }
+                    val brief = if (outcome.success) {
+                        "سمعت الاسم. جرّب المناداة من خارج التطبيق."
+                    } else {
+                        "ما سمعت الاسم زين. ${outcome.reason}. " +
+                            (if (stage2Available) "الذي فهمه التحقق: «$stage2Text». " else "") + "$audioSummary."
+                    }
+                    full to brief
                 } catch (t: Throwable) {
-                    "تعذر إكمال اختبار كلمة التنبيه: ${t.message ?: t.javaClass.simpleName}. أرسل صورة التشخيص كاملة."
+                    val err = "تعذر إكمال اختبار كلمة التنبيه: ${t.message ?: t.javaClass.simpleName}. أرسل صورة التشخيص كاملة."
+                    err to err
                 }
+                val result = pair.first
+                val briefResult = pair.second
                 runOnUiThread {
                     BackgroundAssistant.Diagnostics.lastTest = result
-                    val shown = if (developerMode) result else
-                        if (result.startsWith("نجح")) "سمعت الاسم. جرّب المناداة من خارج التطبيق."
-                        else "ما سمعت الاسم زين. التفاصيل في تشخيص المطوّر."
+                    val shown = if (developerMode) result else briefResult
                     wakeTestResult?.text = shown
                     Toast.makeText(this, shown, Toast.LENGTH_LONG).show()
                     tts.speak(shown, prefs.speechRate, prefs.pitch)
@@ -903,6 +1030,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                 }
             } catch (e: AiException) {
                 UiText.aiError(this, e.kind)
+            } catch (t: Throwable) {
+                "تعذّر إكمال الفحص: ${t.javaClass.simpleName}. جرّب مرة ثانية."
             }
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) testResult.text = message
@@ -929,6 +1058,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     private fun valueToProgress(value: Float): Int = Math.round((value - 0.5f) / 0.1f).coerceIn(0, 15)
 
     override fun onInitResult(ready: Boolean, arabicAvailable: Boolean) {
+        ttsReadyState = ready
+        ttsArabicState = arabicAvailable
         voiceStatus.text = when {
             !ready -> getString(R.string.tts_init_failed)
             !arabicAvailable -> getString(R.string.tts_no_arabic)
@@ -939,9 +1070,10 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     override fun onSpeakStart() {}
     override fun onSpeakDone() {
         if (wakeTesting && wakeTestWaitingTts) {
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            wakeTestHandler.removeCallbacks(wakeTestFallback)
+            wakeTestHandler.postDelayed({
                 beginWakeTestRecording()
-            }, 350L)
+            }, 650L)
         }
     }
     override fun onVolumeTooLow() {
@@ -970,26 +1102,30 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
 
     /** يعرض حالة كل شرط يلزم للتشغيل في الخلفية، ليعرف المستخدم (وقارئ الشاشة) ما الناقص. */
     private fun refreshAutoStatus() {
-        val last = ScreenOnService.lastEventAt
-        val lastText = if (last == 0L) getString(R.string.status_none)
-            else getString(R.string.status_seconds_ago, (System.currentTimeMillis() - last) / 1000)
-        val base = getString(
-            R.string.status_report,
-            yesNo(prefs.autoStart), yesNo(ScreenOnService.running),
-            yesNo(ScreenOnService.overlayGranted(this)),
-            yesNo(MosaediAccessibilityService.isEnabled(this)),
-            lastText
-        )
-        autoStatus.text = base +
-            "\nالميكروفون: " + yesNo(ScreenOnService.micGranted(this)) +
-            "\nالإشعارات: " + yesNo(ScreenOnService.notificationsGranted(this)) +
-            "\nتنبيه ملء الشاشة: " + yesNo(ScreenOnService.fullScreenIntentAllowed(this)) +
-            "\nاستثناء البطارية: " + yesNo(ScreenOnService.batteryExempt(this)) +
-            "\nالوصول للإشعارات: " + yesNo(ScreenOnService.notificationListenerEnabled(this)) +
-            (if (ScreenOnService.lastLaunchResult.isNotEmpty()) {
-                "\nآخر محاولة فتح عند فتح القفل: " + ScreenOnService.lastLaunchResult
-            } else "") +
-            "\n" + BackgroundAssistant.Diagnostics.summary(this)
+        try {
+            val last = ScreenOnService.lastEventAt
+            val lastText = if (last == 0L) getString(R.string.status_none)
+                else getString(R.string.status_seconds_ago, (System.currentTimeMillis() - last) / 1000)
+            val base = getString(
+                R.string.status_report,
+                yesNo(prefs.autoStart), yesNo(ScreenOnService.running),
+                yesNo(ScreenOnService.overlayGranted(this)),
+                yesNo(MosaediAccessibilityService.isEnabled(this)),
+                lastText
+            )
+            autoStatus.text = base +
+                "\nالميكروفون: " + yesNo(ScreenOnService.micGranted(this)) +
+                "\nالإشعارات: " + yesNo(ScreenOnService.notificationsGranted(this)) +
+                "\nتنبيه ملء الشاشة: " + yesNo(ScreenOnService.fullScreenIntentAllowed(this)) +
+                "\nاستثناء البطارية: " + yesNo(ScreenOnService.batteryExempt(this)) +
+                "\nالوصول للإشعارات: " + yesNo(ScreenOnService.notificationListenerEnabled(this)) +
+                (if (ScreenOnService.lastLaunchResult.isNotEmpty()) {
+                    "\nآخر محاولة فتح عند فتح القفل: " + ScreenOnService.lastLaunchResult
+                } else "") +
+                "\n" + BackgroundAssistant.Diagnostics.summary(this)
+        } catch (t: Throwable) {
+            autoStatus.text = "تعذّر تحديث حالة الإعداد."
+        }
     }
 
     override fun onPause() {
@@ -998,6 +1134,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     }
 
     override fun onDestroy() {
+        wakeTestHandler.removeCallbacks(wakeTestFallback)
+        wakeRecorder?.cancel()
         tts.shutdown()
         executor.shutdown()
         super.onDestroy()
