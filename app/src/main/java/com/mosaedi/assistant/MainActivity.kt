@@ -384,7 +384,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (prefs.speakReplies) {
             listenAfterSpeak = true
             setState(AssistantState.SPEAKING)
-            tts.speak(getString(R.string.auto_greeting, prefs.assistantName), prefs.speechRate, prefs.pitch)
+            tts.speak(getString(R.string.auto_greeting), prefs.speechRate, prefs.pitch)
             // محرك نطق بطيء/عالق لا يمنع الاستماع: بعد 4 ثوانٍ نستمع على أي حال
             uiHandler.postDelayed({
                 if (listenAfterSpeak && state == AssistantState.SPEAKING) {
