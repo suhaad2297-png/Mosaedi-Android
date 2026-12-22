@@ -11,3 +11,5 @@ captures/
 node_modules/
 backend/.env
 .env
+keystore.properties
+*.jks

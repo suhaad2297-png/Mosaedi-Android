@@ -1,6 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// ───────── رقم الإصدار (زِدْ الرقمين معًا قبل كل تحديث) ─────────
+val APP_VERSION_CODE = 24
+val APP_VERSION_NAME = "1.0.1"
+
+// قراءة إعدادات التوقيع من ملف keystore.properties المحلي (خارج المستودع).
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -11,9 +25,8 @@ android {
         applicationId = "com.mosaedi.assistant"
         minSdk = 26
         targetSdk = 35
-        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.takeIf { it > 0 }
-        versionCode = if (ciRunNumber != null) 23 + ciRunNumber else 23
-        versionName = if (ciRunNumber != null) "1.0.$ciRunNumber" else "0.7.10"
+        versionCode = APP_VERSION_CODE
+        versionName = APP_VERSION_NAME
 
         // عنوان الخادم الخلفي الافتراضي (ليس سرًا). مرّره عند البناء:
         //   gradle assembleDebug -PmosaediBackendUrl=https://your-server.example.com
@@ -37,32 +50,26 @@ android {
 
     buildTypes {
         release {
-            // لا مفتاح توقيع أو كلمة مرور في المستودع. assembleRelease ينتج
-            // APK غير موقّع ما لم تُمرَّر بيانات مفتاح المالكة عبر البيئة:
-            // KEYSTORE_PATH أو MOSAEDI_KEYSTORE_PATH (وكلمة المرور والاسم المستعار)
-            val keystorePath = System.getenv("MOSAEDI_KEYSTORE_PATH")
-                ?.takeIf { it.isNotBlank() }
-                ?: System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-            val keystorePassword = System.getenv("MOSAEDI_KEYSTORE_PASSWORD")
-                ?.takeIf { it.isNotBlank() }
-                ?: System.getenv("KEYSTORE_PASSWORD")
-            val releaseKeyAlias = System.getenv("MOSAEDI_KEY_ALIAS")
-                ?.takeIf { it.isNotBlank() }
-                ?: System.getenv("KEY_ALIAS")
-            val releaseKeyPassword = System.getenv("MOSAEDI_KEY_PASSWORD")
-                ?.takeIf { it.isNotBlank() }
-                ?: System.getenv("KEY_PASSWORD")
-            if (!keystorePath.isNullOrBlank() &&
-                !keystorePassword.isNullOrBlank() &&
-                !releaseKeyAlias.isNullOrBlank() &&
-                !releaseKeyPassword.isNullOrBlank()
+            // لا مفتاح توقيع أو كلمة مرور في المستودع. يُقرأ التوقيع الثابت
+            // من ملف keystore.properties المحلي (مضاف إلى .gitignore).
+            // إن لم يوجد الملف يُستخدم توقيع debug للتجربة المحلية فقط.
+            val storeFilePath = keystoreProps.getProperty("storeFile")?.trim()
+            val storePass = keystoreProps.getProperty("storePassword")?.trim()
+            val alias = keystoreProps.getProperty("keyAlias")?.trim()
+            val keyPass = keystoreProps.getProperty("keyPassword")?.trim()
+            if (!storeFilePath.isNullOrBlank() &&
+                !storePass.isNullOrBlank() &&
+                !alias.isNullOrBlank() &&
+                !keyPass.isNullOrBlank()
             ) {
                 signingConfig = signingConfigs.create("releaseLocal") {
-                    storeFile = file(keystorePath)
-                    storePassword = keystorePassword
-                    keyAlias = releaseKeyAlias
-                    keyPassword = releaseKeyPassword
+                    storeFile = rootProject.file(storeFilePath)
+                    storePassword = storePass
+                    keyAlias = alias
+                    keyPassword = keyPass
                 }
+            } else {
+                signingConfig = signingConfigs.getByName("debugConfig")
             }
             isMinifyEnabled = false
             isShrinkResources = false

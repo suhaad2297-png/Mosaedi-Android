@@ -17,26 +17,27 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * محدّث التطبيق الذاتي عبر GitHub Releases (بلا أي مكتبة إضافية).
- * - يتحقق من latest.json عند فتح التطبيق وكل 12 ساعة عبر JobScheduler.
- * - ينزّل mosaedi.apk إلى مجلد التطبيق الخاص ويتحقق من الحجم وSHA-256 (إن وُجد).
- * - يعلن التحديث صوتيًا عند الفراغ فقط، ولا يقاطع مكالمة أو جلسة استماع.
- * - يفتح نافذة التثبيت الرسمية للنظام (FileProvider + ACTION_VIEW) بعد تأكيد المستخدم.
- * - كل العمليات محمية بـ try/catch(Throwable) حتى لا ينهار التطبيق أبدًا.
+ * محدّث التطبيق الذاتي المجاني عبر GitHub Releases API (بلا Actions وبلا مكتبات خارجية).
+ * - يتحقق من releases/latest عند فتح التطبيق وكل 12 ساعة عبر JobScheduler.
+ * - يقرأ tag_name والأصل mosaedi.apk (browser_download_url وsize) وbody كملاحظات.
+ * - يقارن الإصدارات رقميًا (1.0.10 أحدث من 1.0.9).
+ * - ينزّل APK إلى مجلد التطبيق الخاص ويتحقق من الحجم، ثم يعلن صوتيًا عند الفراغ فقط.
+ * - يفتح مثبت النظام الرسمي عبر FileProvider بعد تأكيد المستخدم.
+ * - أي خطأ شبكة أو ملف يُتجاهل بصمت (try/catch Throwable) ولا ينهار التطبيق أبدًا.
  */
 object AppUpdater {
-    const val LATEST_JSON_URL =
-        "https://github.com/suhaad2297-png/Mosaedi-Android/releases/latest/download/latest.json"
+    const val LATEST_RELEASE_API_URL =
+        "https://api.github.com/repos/suhaad2297-png/Mosaedi-Android/releases/latest"
+    const val APK_ASSET_NAME = "mosaedi.apk"
     const val CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
     const val JOB_ID = 4107
     const val MIN_APK_BYTES = 100_000L
     const val MAX_APK_BYTES = 150L * 1024L * 1024L
-    const val ANNOUNCEMENT_TEXT = "يوجد تحديث جديد للمساعد. قل نعم لتثبيته"
+    const val ANNOUNCEMENT_TEXT = "يوجد تحديث جديد للمساعد، قل نعم لتثبيته"
     const val PERMISSION_GUIDANCE =
         "لتثبيت التحديث، اسمح لتطبيق مساعدي بتثبيت التطبيقات من هذا المصدر ثم ارجع واضغط ثبّت التحديث."
     const val PERMISSION_DENIED_TEXT =
@@ -44,13 +45,11 @@ object AppUpdater {
 
     private const val PREFS_NAME = "mosaedi_updater"
     private const val K_LAST_CHECK_AT = "last_check_at"
-    private const val K_PENDING_CODE = "pending_version_code"
-    private const val K_PENDING_NAME = "pending_version_name"
+    private const val K_PENDING_VERSION = "pending_version_name"
     private const val K_PENDING_NOTES = "pending_notes"
     private const val K_PENDING_PATH = "pending_apk_path"
     private const val K_PENDING_SIZE = "pending_size"
-    private const val K_PENDING_SHA256 = "pending_sha256"
-    private const val K_ANNOUNCED_CODE = "announced_version_code"
+    private const val K_ANNOUNCED_VERSION = "announced_version_name"
     private const val K_ASKED_INSTALL_PERM = "asked_install_perm"
 
     private const val UPDATES_DIR = "updates"
@@ -59,23 +58,21 @@ object AppUpdater {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_REDIRECTS = 5
-    private const val MAX_JSON_BYTES = 32 * 1024
+    private const val MAX_JSON_BYTES = 512 * 1024
 
     private val ALLOWED_HOSTS = setOf("github.com", "githubusercontent.com")
     private val checking = AtomicBoolean(false)
     private val executor = Executors.newSingleThreadExecutor()
 
-    data class UpdateInfo(
-        val versionCode: Int,
+    data class ReleaseInfo(
+        val tagName: String,
         val versionName: String,
         val downloadUrl: String,
         val sizeBytes: Long,
-        val sha256: String,
         val notes: String
     )
 
     data class PendingUpdate(
-        val versionCode: Int,
         val versionName: String,
         val notes: String,
         val apkFile: File
@@ -109,31 +106,80 @@ object AppUpdater {
         }
     }
 
-    fun parseLatestJson(raw: String): UpdateInfo? {
+    fun normalizeVersionName(tagOrVersion: String): String {
+        return tagOrVersion.trim().removePrefix("v").removePrefix("V").trim()
+    }
+
+    /** يحوّل نص الإصدار (مثل "v1.0.10") إلى قائمة أرقام، أو null إن لم يكن صالحًا. */
+    fun parseVersionParts(tagOrVersion: String): List<Int>? {
+        val clean = normalizeVersionName(tagOrVersion)
+        if (clean.isEmpty()) return null
+        // تجاهل أي لاحقة اختيارية مثل -beta أو +build
+        val core = clean.substringBefore('-').substringBefore('+').trim()
+        if (core.isEmpty()) return null
+        val parts = core.split('.')
+        val out = ArrayList<Int>(parts.size)
+        for (p in parts) {
+            if (p.isEmpty() || !p.all { it in '0'..'9' }) return null
+            val num = p.toIntOrNull() ?: return null
+            out.add(num)
+        }
+        return out
+    }
+
+    /**
+     * يقارن إصدارين مقارنة رقمية: يعيد > 0 إذا كان [remoteTag] أحدث من [currentVersion]،
+     * و0 إذا تساويا، و< 0 إذا كان أقدم. (مثال: 1.0.10 أحدث من 1.0.9).
+     */
+    fun compareVersions(remoteTag: String, currentVersion: String): Int {
+        val a = parseVersionParts(remoteTag) ?: return -1
+        val b = parseVersionParts(currentVersion) ?: return 1
+        val maxLen = maxOf(a.size, b.size)
+        for (i in 0 until maxLen) {
+            val ai = if (i < a.size) a[i] else 0
+            val bi = if (i < b.size) b[i] else 0
+            if (ai != bi) return ai.compareTo(bi)
+        }
+        return 0
+    }
+
+    fun isNewerVersion(currentVersion: String, remoteTag: String): Boolean =
+        parseVersionParts(remoteTag) != null && compareVersions(remoteTag, currentVersion) > 0
+
+    /** يحلّل استجابة GitHub Releases API (/releases/latest). */
+    fun parseGitHubReleaseJson(raw: String): ReleaseInfo? {
         return try {
             val trimmed = raw.trim()
             if (trimmed.isEmpty() || trimmed.length > MAX_JSON_BYTES) return null
             val obj = JSONObject(trimmed)
-            val versionCode = obj.optInt("versionCode", -1)
-            val versionName = obj.optString("versionName", "").trim().take(40)
-            val downloadUrl = obj.optString("downloadUrl", "").trim()
-            if (versionCode <= 0 || versionName.isEmpty() || !isAllowedDownloadUrl(downloadUrl)) {
-                return null
+            if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null
+            val tagName = obj.optString("tag_name", "").trim()
+            val versionName = normalizeVersionName(tagName)
+            if (parseVersionParts(versionName) == null) return null
+
+            val assets = obj.optJSONArray("assets") ?: return null
+            var downloadUrl = ""
+            var sizeBytes = 0L
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name", "").trim()
+                if (name.equals(APK_ASSET_NAME, ignoreCase = true)) {
+                    val candidateUrl = asset.optString("browser_download_url", "").trim()
+                    if (isAllowedDownloadUrl(candidateUrl)) {
+                        downloadUrl = candidateUrl
+                        sizeBytes = asset.optLong("size", 0L).coerceAtLeast(0L)
+                        break
+                    }
+                }
             }
-            val sizeBytes = when {
-                obj.has("sizeBytes") -> obj.optLong("sizeBytes", 0L)
-                obj.has("size") -> obj.optLong("size", 0L)
-                else -> 0L
-            }.coerceAtLeast(0L)
-            val shaRaw = obj.optString("sha256", "").trim().lowercase()
-            val sha256 = if (shaRaw.isEmpty() || shaRaw.matches(Regex("^[0-9a-f]{64}$"))) shaRaw else return null
-            val notes = obj.optString("notes", "").trim().take(400)
-            UpdateInfo(
-                versionCode = versionCode,
+            if (downloadUrl.isEmpty()) return null
+
+            val notes = obj.optString("body", "").trim().take(400)
+            ReleaseInfo(
+                tagName = tagName,
                 versionName = versionName,
                 downloadUrl = downloadUrl,
                 sizeBytes = sizeBytes,
-                sha256 = sha256,
                 notes = notes
             )
         } catch (_: Throwable) {
@@ -141,36 +187,16 @@ object AppUpdater {
         }
     }
 
-    fun isNewerVersion(currentVersionCode: Int, info: UpdateInfo): Boolean =
-        info.versionCode > currentVersionCode
-
-    fun verifyApkFile(file: File, expectedSize: Long, expectedSha256: String): Boolean {
+    fun verifyApkFile(file: File, expectedSize: Long): Boolean {
         return try {
             if (!file.exists() || !file.isFile) return false
             val length = file.length()
             if (length < MIN_APK_BYTES || length > MAX_APK_BYTES) return false
             if (expectedSize > 0L && length != expectedSize) return false
-            if (expectedSha256.isNotEmpty()) {
-                val actual = sha256Hex(file)
-                if (!actual.equals(expectedSha256, ignoreCase = true)) return false
-            }
             true
         } catch (_: Throwable) {
             false
         }
-    }
-
-    fun sha256Hex(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered().use { input ->
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     // ───────── جدولة الفحص الدوري كل 12 ساعة ─────────
@@ -196,25 +222,23 @@ object AppUpdater {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getPendingUpdate(context: Context, currentVersionCode: Int = BuildConfig.VERSION_CODE): PendingUpdate? {
+    fun getPendingUpdate(context: Context, currentVersion: String = BuildConfig.VERSION_NAME): PendingUpdate? {
         return try {
             val sp = prefs(context)
-            val code = sp.getInt(K_PENDING_CODE, 0)
+            val versionName = sp.getString(K_PENDING_VERSION, null) ?: return null
             val path = sp.getString(K_PENDING_PATH, null) ?: return null
-            if (code <= currentVersionCode) {
+            if (!isNewerVersion(currentVersion, versionName)) {
                 clearPendingUpdate(context)
                 return null
             }
             val file = File(path)
             val expectedSize = sp.getLong(K_PENDING_SIZE, 0L)
-            val expectedSha = sp.getString(K_PENDING_SHA256, "") ?: ""
-            if (!verifyApkFile(file, expectedSize, expectedSha)) {
+            if (!verifyApkFile(file, expectedSize)) {
                 clearPendingUpdate(context)
                 return null
             }
             PendingUpdate(
-                versionCode = code,
-                versionName = sp.getString(K_PENDING_NAME, "1.0.$code") ?: "1.0.$code",
+                versionName = versionName,
                 notes = sp.getString(K_PENDING_NOTES, "") ?: "",
                 apkFile = file
             )
@@ -227,12 +251,10 @@ object AppUpdater {
         try {
             val app = context.applicationContext
             prefs(app).edit()
-                .remove(K_PENDING_CODE)
-                .remove(K_PENDING_NAME)
+                .remove(K_PENDING_VERSION)
                 .remove(K_PENDING_NOTES)
                 .remove(K_PENDING_PATH)
                 .remove(K_PENDING_SIZE)
-                .remove(K_PENDING_SHA256)
                 .apply()
             File(File(app.filesDir, UPDATES_DIR), APK_FILE_NAME).delete()
             File(File(app.filesDir, UPDATES_DIR), TMP_FILE_NAME).delete()
@@ -243,16 +265,18 @@ object AppUpdater {
     fun shouldAnnounce(context: Context): Boolean {
         return try {
             val pending = getPendingUpdate(context) ?: return false
-            val announced = prefs(context).getInt(K_ANNOUNCED_CODE, 0)
-            pending.versionCode > announced
+            val announced = prefs(context).getString(K_ANNOUNCED_VERSION, "").orEmpty()
+            announced.isEmpty() || isNewerVersion(announced, pending.versionName)
         } catch (_: Throwable) {
             false
         }
     }
 
-    fun markAnnounced(context: Context, versionCode: Int) {
+    fun markAnnounced(context: Context, versionName: String) {
         try {
-            prefs(context).edit().putInt(K_ANNOUNCED_CODE, versionCode).apply()
+            prefs(context).edit()
+                .putString(K_ANNOUNCED_VERSION, normalizeVersionName(versionName))
+                .apply()
         } catch (_: Throwable) {
         }
     }
@@ -297,21 +321,20 @@ object AppUpdater {
         }
         if (!Net.isOnline(app)) return CheckResult.NoNetwork
 
-        val jsonText = downloadText(LATEST_JSON_URL)
+        val jsonText = downloadText(LATEST_RELEASE_API_URL)
             ?: return CheckResult.Failed("تعذر جلب بيانات التحديث")
         sp.edit().putLong(K_LAST_CHECK_AT, now).apply()
 
-        val info = parseLatestJson(jsonText)
-            ?: return CheckResult.Failed("ملف التحديث غير صالح")
+        val info = parseGitHubReleaseJson(jsonText)
+            ?: return CheckResult.Failed("بيانات الإصدار غير مكتملة")
 
-        if (!isNewerVersion(BuildConfig.VERSION_CODE, info)) {
+        if (!isNewerVersion(BuildConfig.VERSION_NAME, info.versionName)) {
             clearPendingUpdate(app)
             return CheckResult.UpToDate(BuildConfig.VERSION_NAME)
         }
 
-        // إذا نُزّل هذا الإصدار مسبقًا وسليم لا نعيد تنزيله
         val already = getPendingUpdate(app)
-        if (already != null && already.versionCode == info.versionCode) {
+        if (already != null && compareVersions(already.versionName, info.versionName) == 0) {
             return CheckResult.UpdateReady(already)
         }
 
@@ -321,7 +344,7 @@ object AppUpdater {
         }
         val tmpFile = File(dir, TMP_FILE_NAME)
         val finalFile = File(dir, APK_FILE_NAME)
-        val ok = downloadApk(info.downloadUrl, tmpFile, info.sizeBytes, info.sha256)
+        val ok = downloadApk(info.downloadUrl, tmpFile, info.sizeBytes)
         if (!ok) {
             try { tmpFile.delete() } catch (_: Throwable) {}
             return CheckResult.Failed("تعذر تنزيل التحديث أو الملف تالف")
@@ -337,27 +360,25 @@ object AppUpdater {
             return CheckResult.Failed("تعذر حفظ ملف التحديث")
         }
 
-        if (!verifyApkFile(finalFile, info.sizeBytes, info.sha256)) {
+        if (!verifyApkFile(finalFile, info.sizeBytes)) {
             try { finalFile.delete() } catch (_: Throwable) {}
             return CheckResult.Failed("ملف التحديث غير مكتمل")
         }
 
         sp.edit()
-            .putInt(K_PENDING_CODE, info.versionCode)
-            .putString(K_PENDING_NAME, info.versionName)
+            .putString(K_PENDING_VERSION, info.versionName)
             .putString(K_PENDING_NOTES, info.notes)
             .putString(K_PENDING_PATH, finalFile.absolutePath)
             .putLong(K_PENDING_SIZE, info.sizeBytes)
-            .putString(K_PENDING_SHA256, info.sha256)
             .apply()
 
-        DebugLog.add(app, "update", "جاهز للتثبيت: ${info.versionName} (${info.versionCode})")
+        DebugLog.add(app, "update", "جاهز للتثبيت: ${info.versionName}")
         return CheckResult.UpdateReady(
-            PendingUpdate(info.versionCode, info.versionName, info.notes, finalFile)
+            PendingUpdate(info.versionName, info.notes, finalFile)
         )
     }
 
-    private fun openGitHubHttps(rawUrl: String): HttpURLConnection? {
+    private fun openGitHubHttps(rawUrl: String, acceptHeader: String? = null): HttpURLConnection? {
         var current = rawUrl
         repeat(MAX_REDIRECTS + 1) {
             if (!isAllowedDownloadUrl(current)) return null
@@ -366,6 +387,7 @@ object AppUpdater {
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
             conn.setRequestProperty("User-Agent", "Mosaedi-Android/${BuildConfig.VERSION_NAME}")
+            if (acceptHeader != null) conn.setRequestProperty("Accept", acceptHeader)
             conn.connect()
             val code = conn.responseCode
             if (code in 300..399) {
@@ -387,7 +409,7 @@ object AppUpdater {
     private fun downloadText(url: String): String? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = openGitHubHttps(url) ?: return null
+            conn = openGitHubHttps(url, acceptHeader = "application/vnd.github+json") ?: return null
             conn.inputStream.buffered().use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buf = ByteArray(4 * 1024)
@@ -408,17 +430,11 @@ object AppUpdater {
         }
     }
 
-    private fun downloadApk(
-        url: String,
-        target: File,
-        expectedSize: Long,
-        expectedSha256: String
-    ): Boolean {
+    private fun downloadApk(url: String, target: File, expectedSize: Long): Boolean {
         var conn: HttpURLConnection? = null
         return try {
             if (expectedSize > MAX_APK_BYTES) return false
             conn = openGitHubHttps(url) ?: return false
-            val digest = MessageDigest.getInstance("SHA-256")
             var total = 0L
             conn.inputStream.buffered().use { input ->
                 FileOutputStream(target).buffered().use { out ->
@@ -429,18 +445,11 @@ object AppUpdater {
                         total += n
                         if (total > MAX_APK_BYTES) return false
                         out.write(buf, 0, n)
-                        digest.update(buf, 0, n)
                     }
                     out.flush()
                 }
             }
-            if (total < MIN_APK_BYTES) return false
-            if (expectedSize > 0L && total != expectedSize) return false
-            if (expectedSha256.isNotEmpty()) {
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actual.equals(expectedSha256, ignoreCase = true)) return false
-            }
-            true
+            total >= MIN_APK_BYTES && (expectedSize <= 0L || total == expectedSize)
         } catch (_: Throwable) {
             false
         } finally {
@@ -509,7 +518,7 @@ object AppUpdater {
     }
 }
 
-/** خدمة خلفية مدمجة (JobScheduler) تفحص التحديثات كل 12 ساعة بلا WorkManager. */
+/** خدمة خلفية مدمجة (JobScheduler) تفحص التحديثات كل 12 ساعة بلا مكتبات ثقيلة. */
 class AppUpdateJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
         try {

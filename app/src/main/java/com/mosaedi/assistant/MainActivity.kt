@@ -1106,7 +1106,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 recorder.isRecording ||
                 MosaediAccessibilityService.hasActiveTask()
             if (announceIfReady && !busy && AppUpdater.shouldAnnounce(this)) {
-                AppUpdater.markAnnounced(this, pending.versionCode)
+                AppUpdater.markAnnounced(this, pending.versionName)
                 pendingUpdateConfirm = true
                 listenAfterSpeak = prefs.speakReplies
                 localAnnounce(AppUpdater.ANNOUNCEMENT_TEXT)
