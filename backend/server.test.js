@@ -420,3 +420,62 @@ test('تحديد المعدل لكل جهاز لا لكل الخادم', async (
   assert.equal((await s.call('/v1/chat', { body: b, headers: { 'x-mosaedi-device': 'device-aaaa' } })).status, 429);
   s.close();
 });
+
+test('تحويل الصوت 429 يمرر ترويسة retry-after', async () => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '42' });
+      res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const app = createServer({ ...loadConfig({}), groqKey: 'gk', appToken: '', groqBase: `http://127.0.0.1:${upPort}` });
+  const port = await listen(app);
+  const audio = Buffer.alloc(2400, 1);
+  const r = await fetch(`http://127.0.0.1:${port}/v1/transcribe`, {
+    method: 'POST', headers: { 'content-type': 'audio/wav' }, body: audio,
+  });
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.get('retry-after'), '42');
+  assert.equal((await r.json()).error, 'rate_limited');
+  app.close(); upstream.close();
+});
+
+test('تحديد معدل التحقق من كلمة التنبيه معزول عن الدردشة والأوامر الحقيقية', async () => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url.includes('/audio/transcriptions')) {
+        res.end(JSON.stringify({ text: 'مساعدي' }));
+      } else {
+        res.end(JSON.stringify({ content: [{ type: 'text', text: '{"intent":"none","say":"أهلًا"}' }] }));
+      }
+    });
+  });
+  const upPort = await listen(upstream);
+  const app = createServer({
+    ...loadConfig({}),
+    apiKey: 'ak',
+    groqKey: 'gk',
+    appToken: '',
+    ratePerMinute: 1,
+    upstream: `http://127.0.0.1:${upPort}`,
+    groqBase: `http://127.0.0.1:${upPort}`,
+  });
+  const port = await listen(app);
+  const audio = Buffer.alloc(2400, 1);
+  const wakeHeaders = { 'content-type': 'audio/wav', 'x-mosaedi-device': 'device-w1', 'x-mosaedi-purpose': 'wake' };
+  // أول فحص wake ينجح، والثاني يُحدّ بـ 429 داخل دلو wake فقط
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', headers: wakeHeaders, body: audio })).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/transcribe`, { method: 'POST', headers: wakeHeaders, body: audio })).status, 429);
+  // لكن أمر التحويل الحقيقي (أو الدردشة) لنفس الجهاز يبقى متاحًا
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-mosaedi-device': 'device-w1' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'مرحبا' }] }),
+  })).status, 200);
+  app.close(); upstream.close();
+});
+

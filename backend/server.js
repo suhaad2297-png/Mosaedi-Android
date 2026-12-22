@@ -358,7 +358,7 @@ function httpPost(urlStr, headers, body, timeoutMs) {
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8'), retryAfter: res.headers['retry-after'] || '' }));
     });
     req.on('timeout', () => req.destroy(Object.assign(new Error('upstream timeout'), { timeout: true })));
     req.on('error', reject);
@@ -398,6 +398,7 @@ async function transcribe(cfg, audio, hint, timeoutMs = cfg.upstreamTimeoutMs, p
   if (r.status < 200 || r.status >= 300) {
     const err = new Error('stt upstream status ' + r.status);
     err.upstreamStatus = r.status;
+    err.retryAfter = r.retryAfter || '';
     throw err;
   }
   let data;
@@ -521,13 +522,14 @@ function createServer(cfg = loadConfig()) {
   }, 60_000);
   sweep.unref();
 
-  function limited(req) {
-    const key = rateLimitKey(cfg, req);
+  function limited(req, scope = 'default', maxPerMinute = cfg.ratePerMinute) {
+    const baseKey = rateLimitKey(cfg, req);
+    const key = scope === 'default' ? baseKey : baseKey + ':' + scope;
     const now = Date.now();
     let e = hits.get(key);
     if (!e || e.reset <= now) { e = { count: 0, reset: now + 60_000 }; hits.set(key, e); }
     e.count += 1;
-    return e.count > cfg.ratePerMinute;
+    return e.count > maxPerMinute;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -567,7 +569,11 @@ function createServer(cfg = loadConfig()) {
       }
       if (req.method === 'POST' && path === '/v1/transcribe') {
         if (!tokenOk(cfg, req)) return sendJson(res, 401, { error: 'unauthorized' });
-        if (limited(req)) return sendJson(res, 429, { error: 'rate_limited' });
+        const purpose = String(req.headers['x-mosaedi-purpose'] || '').trim().toLowerCase().slice(0, 16);
+        const isWake = purpose === 'wake';
+        if (limited(req, isWake ? 'wake' : 'default', isWake ? Math.min(cfg.ratePerMinute, 12) : cfg.ratePerMinute)) {
+          return sendJson(res, 429, { error: 'rate_limited' });
+        }
         if (!cfg.groqKey) return sendJson(res, 503, { error: 'stt_not_configured' });
         let audio;
         try { audio = await readBodyBuffer(req, cfg.maxAudioBytes); }
@@ -575,12 +581,14 @@ function createServer(cfg = loadConfig()) {
         if (audio.length < 2000) return sendJson(res, 400, { error: 'invalid_audio' });
         try {
           const hint = decodeHintHeader(req.headers['x-mosaedi-hint']);
-          const purpose = String(req.headers['x-mosaedi-purpose'] || '').trim().toLowerCase().slice(0, 16);
           return sendJson(res, 200, { text: await transcribe(cfg, audio, hint, cfg.requestTimeoutMs, purpose) });
         } catch (e) {
           if (e.timeout) return sendJson(res, 504, { error: 'upstream_timeout' });
           console.error('[stt]', e.message);
-          if (e.upstreamStatus === 429) return sendJson(res, 429, { error: 'rate_limited' });
+          if (e.upstreamStatus === 429) {
+            if (e.retryAfter) res.setHeader('retry-after', String(e.retryAfter).slice(0, 32));
+            return sendJson(res, 429, { error: 'rate_limited' });
+          }
           if (e.upstreamStatus === 401 || e.upstreamStatus === 403) return sendJson(res, 503, { error: 'provider_auth_error' });
           return sendJson(res, 502, { error: 'upstream_error' });
         }

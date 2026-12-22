@@ -6,8 +6,8 @@ plugins {
 }
 
 // ───────── رقم الإصدار (زِدْ الرقمين معًا قبل كل تحديث) ─────────
-val APP_VERSION_CODE = 24
-val APP_VERSION_NAME = "1.0.1"
+val APP_VERSION_CODE = 25
+val APP_VERSION_NAME = "1.0.2"
 
 // قراءة إعدادات التوقيع من ملف keystore.properties المحلي (خارج المستودع).
 val keystorePropsFile = rootProject.file("keystore.properties")

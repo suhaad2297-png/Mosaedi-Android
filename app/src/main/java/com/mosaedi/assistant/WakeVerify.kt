@@ -367,7 +367,7 @@ object WakeVerify {
         }
     }
 
-    const val MAX_VERIFICATIONS_PER_MINUTE = 6
+    const val MAX_VERIFICATIONS_PER_MINUTE = 3
 
     class CandidateThrottle {
         private var lastVerifyAt = 0L

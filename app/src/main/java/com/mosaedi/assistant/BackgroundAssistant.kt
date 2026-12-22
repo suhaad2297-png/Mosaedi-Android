@@ -643,6 +643,16 @@ class BackgroundAssistant(
             pendingPreRollPcm = null
             return
         }
+        if (AiClient.isWakeRateLimited()) {
+            Diagnostics.silentRejectedCount++
+            Diagnostics.rejectedCount++
+            Diagnostics.lastVerifyText = ""
+            Diagnostics.lastVerifyReason = "توقف التحقق الصامت مؤقتًا بسبب حد الطلبات"
+            Diagnostics.lastRejectReason = Diagnostics.lastVerifyReason
+            synchronized(verifyBufferLock) { verifyBuffer.clear() }
+            pendingPreRollPcm = null
+            return
+        }
         verifyInFlight = true
         val name = prefs.assistantName
         val startedAt = System.currentTimeMillis()
@@ -699,12 +709,17 @@ class BackgroundAssistant(
             } catch (e: Exception) {
                 Diagnostics.lastVerifyMs = System.currentTimeMillis() - startedAt
                 Diagnostics.lastVerifyText = ""
-                Diagnostics.lastVerifyReason =
+                val isRateLimited = e is AiException && e.kind == AiException.Kind.RATE_LIMITED
+                Diagnostics.lastVerifyReason = if (isRateLimited) {
+                    "توقف التحقق الصامت مؤقتًا بسبب حد الطلبات؛ رُفض المرشح بصمت"
+                } else {
                     "تعذر التحقق (${e.javaClass.simpleName})؛ رُفض المرشح بصمت"
+                }
                 Diagnostics.lastRejectReason = Diagnostics.lastVerifyReason
                 Diagnostics.silentRejectedCount++
                 Diagnostics.rejectedCount++
                 candidateThrottle.onRejected(System.currentTimeMillis())
+                if (isRateLimited) DebugLog.add(appContext, "wake", Diagnostics.lastVerifyReason)
             } finally {
                 verifyInFlight = false
                 if (!accepted) {

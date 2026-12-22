@@ -147,5 +147,35 @@ class AiClientTest {
         assertEquals("unknown", AiClient.serverErrorName("not json"))
     }
 
-}
+    @Test fun parseRetryAfterClampsAndDefaults() {
+        assertEquals(60_000L, AiClient.parseRetryAfterMs(null))
+        assertEquals(60_000L, AiClient.parseRetryAfterMs("invalid"))
+        assertEquals(5_000L, AiClient.parseRetryAfterMs("1"))
+        assertEquals(42_000L, AiClient.parseRetryAfterMs("42"))
+        assertEquals(180_000L, AiClient.parseRetryAfterMs("999"))
+    }
 
+    @Test fun rateLimitCooldownSeparatesWakeAndGlobal() {
+        AiClient.resetRateLimitsForTest()
+        val t0 = 1_000_000L
+        try {
+            assertFalse(AiClient.isWakeRateLimited(t0))
+            assertEquals(0L, AiClient.rateLimitRemainingSec(t0))
+
+            AiClient.recordRateLimit("30", isWake = true, nowMs = t0)
+            assertTrue(AiClient.isWakeRateLimited(t0 + 1_000L))
+            assertEquals(0L, AiClient.rateLimitRemainingSec(t0 + 1_000L))
+
+            AiClient.recordRateLimit("45", isWake = false, nowMs = t0)
+            assertTrue(AiClient.isWakeRateLimited(t0 + 1_000L))
+            assertEquals(44L, AiClient.rateLimitRemainingSec(t0 + 1_000L))
+            assertFalse(AiClient.isWakeRateLimited(t0 + 46_000L))
+            assertEquals(0L, AiClient.rateLimitRemainingSec(t0 + 46_000L))
+        } finally {
+            AiClient.resetRateLimitsForTest()
+        }
+        assertFalse(AiClient.isWakeRateLimited(t0))
+        assertEquals(0L, AiClient.rateLimitRemainingSec(t0))
+    }
+
+}

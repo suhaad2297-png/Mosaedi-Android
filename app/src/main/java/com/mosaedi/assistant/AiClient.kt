@@ -45,12 +45,47 @@ object AiClient {
     private const val CONNECT_TIMEOUT_MS = 20_000
     private const val CHAT_READ_TIMEOUT_MS = 75_000
     private const val HEALTH_READ_TIMEOUT_MS = 75_000
-    // الخادم المنشور يستدعي المزوّد مرتين (نية ثم دردشة)؛ تاريخ 20 رسالة
-    // قد يضرب حد رموز المزوّد فيعود 502 بينما اختبار «جاهز» القصير ينجح.
-    // سياق قصير يكفي للمحادثة ويقلل الرموز في الاستدعاءين معًا.
-    private const val MAX_CHAT_BODY_BYTES = 12_000
-    private const val MAX_CHAT_MESSAGES = 8
-    private const val MAX_CHAT_MESSAGE_CHARS = 2_000
+    // سياق مختصر يقلل استهلاك الرموز على حدود Groq المجانية (TPM) دون التأثير على المحادثات القصيرة.
+    private const val MAX_CHAT_BODY_BYTES = 6_000
+    private const val MAX_CHAT_MESSAGES = 6
+    private const val MAX_CHAT_MESSAGE_CHARS = 1_500
+    private const val DEFAULT_RATE_LIMIT_MS = 60_000L
+    private const val MIN_RATE_LIMIT_MS = 5_000L
+    private const val MAX_RATE_LIMIT_MS = 180_000L
+
+    @Volatile var rateLimitUntilMs: Long = 0L
+        private set
+    @Volatile var wakeRateLimitUntilMs: Long = 0L
+        private set
+
+    fun isWakeRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < wakeRateLimitUntilMs || nowMs < rateLimitUntilMs
+
+    fun rateLimitRemainingSec(nowMs: Long = System.currentTimeMillis()): Long {
+        val remain = rateLimitUntilMs - nowMs
+        return if (remain <= 0L) 0L else (remain + 999L) / 1000L
+    }
+
+    internal fun parseRetryAfterMs(header: String?, defaultMs: Long = DEFAULT_RATE_LIMIT_MS): Long {
+        val secs = header?.trim()?.toLongOrNull() ?: return defaultMs
+        return (secs * 1000L).coerceIn(MIN_RATE_LIMIT_MS, MAX_RATE_LIMIT_MS)
+    }
+
+    internal fun recordRateLimit(
+        retryAfterHeader: String?,
+        isWake: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val waitMs = parseRetryAfterMs(retryAfterHeader, DEFAULT_RATE_LIMIT_MS)
+        val until = nowMs + waitMs
+        if (until > wakeRateLimitUntilMs) wakeRateLimitUntilMs = until
+        if (!isWake && until > rateLimitUntilMs) rateLimitUntilMs = until
+    }
+
+    internal fun resetRateLimitsForTest() {
+        rateLimitUntilMs = 0L
+        wakeRateLimitUntilMs = 0L
+    }
 
     /** آخر تشخيص آمن للمحادثة: حالة وخطأ خادم وحجم فقط، بلا محتوى أو رمز. */
     @Volatile var lastChatDiagnostic: String = "لا محادثة بعد"
@@ -174,7 +209,7 @@ object AiClient {
         var attempt = 0
         while (true) {
             val body = bodies[attempt]
-            val (code, text) = request("POST", "$base/v1/chat", token, body, CHAT_READ_TIMEOUT_MS, deviceId)
+            val (code, text, retryAfter) = requestWithRetryAfter("POST", "$base/v1/chat", token, body, CHAT_READ_TIMEOUT_MS, deviceId)
             lastChatDiagnostic = "chat attempt=${attempt + 1} http=$code error=${serverErrorName(text)} bytes=${body.toByteArray(Charsets.UTF_8).size}"
             if (code in 200..299) {
                 try { return parseResult(text) } catch (e: AiException) {
@@ -184,6 +219,7 @@ object AiClient {
                     continue
                 }
             }
+            if (code == 429) recordRateLimit(retryAfter, isWake = false)
             if (!shouldRetryChat(code, attempt)) throw statusError(code, serverErrorName(text))
             attempt += 1
             // انتظار أطول من السابق: 502 قد يكون حد رموز/معدل مزوّد متنكرًا
@@ -220,7 +256,11 @@ object AiClient {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) throw statusError(code)
+            if (code == 429) {
+                recordRateLimit(conn.getHeaderField("Retry-After"), isWake = purpose.trim().equals("wake", ignoreCase = true))
+                throw statusError(code, serverErrorName(text))
+            }
+            if (code !in 200..299) throw statusError(code, serverErrorName(text))
             return try {
                 JSONObject(text).optString("text", "").trim()
             } catch (e: JSONException) {
@@ -260,6 +300,7 @@ object AiClient {
     fun warmUp(baseUrl: String, token: String, deviceId: String = "") {
         val base = normalizeBaseUrl(baseUrl) ?: return
         val now = System.currentTimeMillis()
+        if (now < rateLimitUntilMs) return
         if (now - lastWarmAt < 4 * 60_000L) return
         lastWarmAt = now
         Thread {
@@ -284,6 +325,11 @@ object AiClient {
     }
 
     private fun request(method: String, url: String, token: String, body: String?, readTimeoutMs: Int, deviceId: String = ""): Pair<Int, String> {
+        val (code, text, _) = requestWithRetryAfter(method, url, token, body, readTimeoutMs, deviceId)
+        return code to text
+    }
+
+    private fun requestWithRetryAfter(method: String, url: String, token: String, body: String?, readTimeoutMs: Int, deviceId: String = ""): Triple<Int, String, String?> {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -302,7 +348,8 @@ object AiClient {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return code to text
+            val retryAfter = if (code == 429) conn.getHeaderField("Retry-After") else null
+            return Triple(code, text, retryAfter)
         } catch (e: MalformedURLException) {
             throw AiException(AiException.Kind.NOT_CONFIGURED, "malformed url")
         } catch (e: SocketTimeoutException) {

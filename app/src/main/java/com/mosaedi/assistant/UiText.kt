@@ -11,7 +11,11 @@ object UiText {
         AiException.Kind.NOT_CONFIGURED -> context.getString(R.string.err_ai_not_configured)
         AiException.Kind.NO_INTERNET -> context.getString(R.string.err_no_internet)
         AiException.Kind.UNAUTHORIZED -> context.getString(R.string.err_unauthorized)
-        AiException.Kind.RATE_LIMITED -> context.getString(R.string.err_rate_limited)
+        AiException.Kind.RATE_LIMITED -> {
+            val sec = AiClient.rateLimitRemainingSec()
+            if (sec > 0L) "وصلنا لحد الطلبات مؤقتًا. انتظر $sec ثانية ثم أعد المحاولة."
+            else context.getString(R.string.err_rate_limited)
+        }
         AiException.Kind.AI_UNAVAILABLE -> context.getString(R.string.err_ai_unavailable)
         AiException.Kind.SERVER -> context.getString(R.string.err_server)
         AiException.Kind.BAD_RESPONSE -> context.getString(R.string.err_bad_response)
