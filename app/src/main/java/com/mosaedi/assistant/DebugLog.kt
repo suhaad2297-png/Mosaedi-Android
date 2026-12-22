@@ -38,7 +38,10 @@ object DebugLog {
         return out.take(MAX_MSG_CHARS)
     }
 
+    private val RELEASE_ERROR_TAGS = setOf("error", "crash", "خطأ", "security", "a11y")
+
     fun add(context: Context, tag: String, msg: String) {
+        if (!BuildConfig.DEBUG && tag.lowercase(Locale.ROOT) !in RELEASE_ERROR_TAGS) return
         try {
             synchronized(lock) {
                 val f = File(context.applicationContext.filesDir, FILE)

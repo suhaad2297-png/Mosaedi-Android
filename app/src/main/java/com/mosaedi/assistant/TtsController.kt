@@ -99,17 +99,17 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
             val r = tts.setLanguage(it)
             r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
         }
-        // أفضل صوت عربي متاح: جودة أعلى، محلي لا شبكي، ويفضَّل صوت نسائي
-        // واضح إن وجد (طلب سها: لا صوت رجل آلي غير مفهوم). إن كان صوت
-        // الجهاز نفسه آليًا فهذا حدّ المحرك، ويُذكر في الإعدادات.
+        // أفضل صوت عربي متاح: إن اختارت المستخدمة صوتًا بعينه في الإعدادات نطبّقه أولًا،
+        // وإلا نختار أعلى جودة (مع دعم الأصوات العصبية/الشبكية الأوضح)، ثم النسائي الواضح.
         try {
-            val arabicVoice = tts.voices
-                ?.filter { it.locale.language == "ar" }
-                ?.maxByOrNull { voiceScore(it) }
-            if (arabicVoice != null) {
-                tts.voice = arabicVoice
+            val savedName = Prefs(appContext).ttsVoiceName
+            val arabicVoices = tts.voices?.filter { it.locale.language == "ar" }.orEmpty()
+            val chosen = arabicVoices.firstOrNull { savedName.isNotBlank() && it.name == savedName }
+                ?: arabicVoices.maxByOrNull { voiceScore(it, online = Net.isOnline(appContext)) }
+            if (chosen != null) {
+                tts.voice = chosen
                 arabicAvailable = true
-                chosenVoiceName = arabicVoice.name
+                chosenVoiceName = chosen.name
             }
         } catch (e: Exception) { /* بعض المحركات ترمي هنا؛ اللغة المضبوطة تكفي */ }
         try {
@@ -131,15 +131,72 @@ class TtsController(context: Context, private val listener: Listener) : TextToSp
         }
     }
 
-    /** تقييم صوت عربي: الجودة أولًا، ثم المحلي، ثم النسائي الواضح، ثم اللهجة الأقرب. */
-    internal fun voiceScore(voice: android.speech.tts.Voice): Int {
+    /** الأصوات العربية المتاحة على الجهاز مرتّبة بالأفضلية، لاختيار المستخدم في الإعدادات. */
+    fun availableArabicVoices(): List<Pair<String, String>> = try {
+        val online = Net.isOnline(appContext)
+        engine?.voices
+            ?.filter { it.locale.language == "ar" }
+            ?.sortedByDescending { voiceScore(it, online) }
+            ?.map { v -> v.name to formatVoiceLabel(v) }
+            .orEmpty()
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    /** يطبّق صوتًا محددًا فورًا دون إعادة تهيئة المحرك. */
+    fun applyPreferredVoice(voiceName: String): Boolean {
+        val tts = engine ?: return false
+        return try {
+            val target = if (voiceName.isBlank()) {
+                tts.voices?.filter { it.locale.language == "ar" }
+                    ?.maxByOrNull { voiceScore(it, Net.isOnline(appContext)) }
+            } else {
+                tts.voices?.firstOrNull { it.name == voiceName }
+            }
+            if (target != null) {
+                tts.voice = target
+                chosenVoiceName = target.name
+                true
+            } else false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun formatVoiceLabel(voice: android.speech.tts.Voice): String {
+        val country = when (voice.locale.country.uppercase(java.util.Locale.ROOT)) {
+            "SA" -> "سعودي"
+            "EG" -> "مصري"
+            "SD" -> "سوداني"
+            "AE" -> "إماراتي"
+            "JO" -> "أردني"
+            "MA" -> "مغربي"
+            else -> "عربي"
+        }
+        val quality = when {
+            voice.quality >= android.speech.tts.Voice.QUALITY_VERY_HIGH -> "جودة عالية جدًا"
+            voice.quality >= android.speech.tts.Voice.QUALITY_HIGH -> "جودة عالية"
+            else -> "قياسي"
+        }
+        val net = if (voice.isNetworkConnectionRequired) " · يتطلب نت" else ""
+        val short = voice.name.substringAfterLast('-').take(6)
+        return "$country ($short) — $quality$net"
+    }
+
+    /** تقييم صوت عربي: الجودة العصبية أولًا، ثم توفر الإنترنت للصوت الشبكي، ثم النسائي الواضح، ثم اللهجة الأقرب. */
+    internal fun voiceScore(voice: android.speech.tts.Voice, online: Boolean = true): Int {
         var score = voice.quality * 10 - voice.latency
-        if (!voice.isNetworkConnectionRequired) score += 400
         val name = voice.name.lowercase(java.util.Locale.ROOT)
-        if ("female" in name || "-f-" in name || name.endsWith("-f")) score += 120
-        if ("male" in name && "female" !in name) score -= 60
+        if ("neural" in name || "wavenet" in name || "natural" in name) score += 120
+        if (voice.isNetworkConnectionRequired) {
+            score += if (online) 40 else -500
+        } else {
+            score += if (online) 20 else 400
+        }
+        if ("female" in name || "-f-" in name || name.endsWith("-f")) score += 100
+        if ("male" in name && "female" !in name) score -= 50
         score += when (voice.locale.country.uppercase(java.util.Locale.ROOT)) {
-            "SA" -> 30; "EG" -> 25; "SD" -> 25; "" -> 15; else -> 10
+            "SA" -> 45; "SD" -> 30; "EG" -> 25; "" -> 20; else -> 10
         }
         return score
     }

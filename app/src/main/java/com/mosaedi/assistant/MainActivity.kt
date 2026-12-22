@@ -21,8 +21,11 @@ import android.provider.Settings
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -85,10 +88,21 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private var usingRecorder = false
     private var serverSttOk = true
     private var noSpeechRetries = 0
+    private var pendingCancelConfirm = false
+    private var pendingUpdateConfirm = false
+    private var waitingInstallPermission = false
+    private var installUpdateButton: Button? = null
+    private var unknownAnswerRetries = 0
+    @Volatile private var lastSpokenText = ""
+    @Volatile private var lastSpokenAtMs = 0L
+    @Volatile private var lastReplyForRepeat = ""
+    private val autoListenRunnable = Runnable { maybeAutoListen() }
 
     private val screenOffReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             pendingPlan = null
+            pendingCancelConfirm = false
+            pendingUpdateConfirm = false
             pendingDangerous?.invoke(false); pendingDangerous = null
             val st = dialogueState
             dialogueState = null
@@ -224,6 +238,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         handleResultIntent(intent)
         handleAutoListenIntent(intent)
         ensureBackgroundService()
+        AppUpdater.schedulePeriodic(this)
+        AppUpdater.checkAsync(this, force = false) { res ->
+            if (res is AppUpdater.CheckResult.UpdateReady) {
+                postUi { refreshUpdateUi(announceIfReady = true) }
+            }
+        }
     }
 
     /** مرة واحدة عند أول تشغيل: اطلب كل الأذونات دفعة واحدة (جهات الاتصال، الاتصال، الرسائل، الإشعارات)
@@ -392,6 +412,15 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             loadConversation()
         }
         updateEmptyView()
+        if (waitingInstallPermission) {
+            waitingInstallPermission = false
+            if (AppUpdater.canRequestInstallPackages(this)) {
+                triggerUpdateInstall()
+            } else {
+                localAnnounce(AppUpdater.PERMISSION_DENIED_TEXT)
+            }
+        }
+        refreshUpdateUi(announceIfReady = true)
     }
 
     override fun onStop() {
@@ -414,6 +443,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         MosaediAccessibilityService.dangerousActionConfirmer = null
         ActionExecutor.smsResultListener = null
         if (instance?.get() === this) instance = null
+        uiHandler.removeCallbacks(autoListenRunnable)
         setMicForeground(false)
         recorder.cancel()
         tone?.release()
@@ -474,12 +504,154 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (clean.isEmpty()) return
         DebugLog.add(this, "سمع", "طول=${clean.length} " + if (fromVoice) "(صوت)" else "(كتابة)")
         setMicForeground(false)
+        uiHandler.removeCallbacks(autoListenRunnable)
         tts.stop()
         voice.cancel()
         recorder.cancel()
         usingRecorder = false
         lastWasVoice = fromVoice
+        listenAfterSpeak = false
         input.text = null
+
+        val nameNorm = LocalCommands.normalize(prefs.assistantName)
+        val normalizedAll = LocalCommands.normalize(clean)
+        val stripped = normalizedAll
+            .removePrefix("يا $nameNorm ").removePrefix("$nameNorm ")
+            .removeSuffix(" يا $nameNorm").removeSuffix(" $nameNorm").trim()
+        val hasPendingContext = pendingPlan != null || dialogueState != null || pendingDangerous != null
+        val inMessageBody = dialogueState?.step == DialogueStep.NEED_TEXT
+
+        // تأكيد إلغاء طلب معلّق بعد «خلاص ما أبغى شي»
+        if (pendingCancelConfirm) {
+            if (CommandIsolation.isExplicitDismissNothing(stripped) ||
+                stripped in setOf("الغي", "الغاء", "وقف", "توقف", "stop", "cancel")
+            ) {
+                pendingCancelConfirm = false
+                pendingPlan = null
+                dialogueState = null
+                pendingDangerous?.invoke(false); pendingDangerous = null
+                localExchange(clean, "حاضر")
+                return
+            }
+            when (Confirmation.parse(stripped)) {
+                Confirmation.Answer.YES -> {
+                    pendingCancelConfirm = false
+                    pendingPlan = null
+                    dialogueState = null
+                    pendingDangerous?.invoke(false); pendingDangerous = null
+                    localExchange(clean, "حاضر")
+                    return
+                }
+                Confirmation.Answer.NO -> {
+                    pendingCancelConfirm = false
+                    val resume = pendingPlan?.confirmText
+                        ?: dialogueState?.let { ConversationDialogue.tick(it, System.currentTimeMillis()).prompt }
+                    if (resume != null) {
+                        listenAfterSpeak = lastWasVoice
+                        localExchange(clean, resume)
+                    } else {
+                        localExchange(clean, "تمام")
+                    }
+                    return
+                }
+                Confirmation.Answer.OTHER -> {
+                    pendingCancelConfirm = false
+                    pendingPlan = null
+                    dialogueState = null
+                    pendingDangerous?.invoke(false); pendingDangerous = null
+                    localExchange(clean, "حاضر")
+                    return
+                }
+            }
+        }
+
+        // تأكيد تثبيت تحديث جاهز بعد الإعلان الصوتي
+        if (pendingUpdateConfirm) {
+            pendingUpdateConfirm = false
+            when (Confirmation.parse(stripped)) {
+                Confirmation.Answer.YES -> {
+                    triggerUpdateInstall()
+                    return
+                }
+                Confirmation.Answer.NO -> {
+                    localExchange(clean, "تمام، تقدر تثبّت التحديث لاحقًا من الإعدادات.")
+                    return
+                }
+                Confirmation.Answer.OTHER -> {
+                    // المستخدم نطق أمرًا آخر: لا نحبسه في سؤال التحديث
+                }
+            }
+        }
+
+        // إلغاء صريح مباشر
+        if (stripped in setOf("الغي", "الغاء", "وقف", "اوقف", "توقف", "stop", "cancel", "انسى", "انسى الموضوع")) {
+            pendingCancelConfirm = false
+            pendingPlan = null
+            dialogueState = null
+            pendingDangerous?.invoke(false); pendingDangerous = null
+            localExchange(clean, "حاضر")
+            return
+        }
+
+        // «خلاص ما أبغى شي» وأخواتها: مطابقة موحدة مع الخلفية (دون إرسال للذكاء الاصطناعي)
+        if (!inMessageBody && CommandIsolation.isExplicitDismissNothing(stripped)) {
+            if (hasPendingContext) {
+                pendingCancelConfirm = true
+                listenAfterSpeak = lastWasVoice
+                localExchange(clean, "أكيد تبي ألغي؟")
+            } else {
+                pendingPlan = null
+                dialogueState = null
+                localExchange(clean, "حاضر")
+            }
+            return
+        }
+
+        // عبارات المجاملة القصيرة («شكرًا» / «تمام»): لا تلغي حوارًا ينتظر جوابًا!
+        if (!inMessageBody && CommandIsolation.isCourtesyOnly(stripped)) {
+            val isConfirmWord = Confirmation.parse(stripped) == Confirmation.Answer.YES
+            if (hasPendingContext) {
+                if (!isConfirmWord) {
+                    val resume = pendingPlan?.confirmText
+                        ?: dialogueState?.let { ConversationDialogue.tick(it, System.currentTimeMillis()).prompt }
+                    if (resume != null && unknownAnswerRetries < MAX_SILENT_RETRIES) {
+                        unknownAnswerRetries++
+                        listenAfterSpeak = lastWasVoice
+                        localExchange(clean, "العفو. $resume")
+                    } else {
+                        unknownAnswerRetries = 0
+                        pendingPlan = null
+                        dialogueState = null
+                        localExchange(clean, "العفو")
+                    }
+                    return
+                }
+            } else {
+                localExchange(clean, "العفو")
+                return
+            }
+        }
+
+        // إعادة آخر رد منطوق
+        if (!inMessageBody && CommandIsolation.isRepeatRequest(stripped)) {
+            localExchange(clean, lastReplyForRepeat.ifBlank { "ما قلت شي قبل شوي." })
+            return
+        }
+
+        // فحص «هل كل شيء يعمل؟» الصوتي الآمن
+        if (!inMessageBody && CommandIsolation.isHealthCheckQuestion(stripped)) {
+            val seq = ++requestSeq
+            setState(AssistantState.THINKING)
+            executor.execute {
+                val report = SafeDiagnostics.runWithNetwork(this, prefs)
+                val convId = ensureConversation(clean)
+                val u = db.addMessage(convId, ChatMessage.ROLE_USER, clean)
+                postUi { appendMessage(u) }
+                val m = db.addMessage(convId, ChatMessage.ROLE_ASSISTANT, report.spokenSummary(), isLocal = true)
+                postUi { if (seq == requestSeq) deliverReply(m) }
+            }
+            return
+        }
 
         pendingDangerous?.let { proceed ->
             when (Confirmation.parse(clean)) {
@@ -514,6 +686,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         }
 
         noSpeechRetries = 0
+        unknownAnswerRetries = 0
 
         // إشعار معلّق بانتظار إذن القراءة: «اقرأ الرسالة» / «منو الرسّل لي؟»
         val pendingSender = MosaediNotificationListenerService.pendingSender()
@@ -534,19 +707,10 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
         }
 
-        // «شغل الأغنية» وحده: نفّذ آخر طلب قريب، أو اسأل سؤالًا واحدًا قصيرًا
+        // «شغل الأغنية» وحده: لا يعيد تشغيل آخر مقطع قديم تلقائيًا؛ يسأل بوضوح
         if (CommandParser.isBarePlayRequest(clean)) {
-            val last = prefs.lastMediaQuery
-            val recent = last.isNotBlank() &&
-                System.currentTimeMillis() - prefs.lastMediaAt < 30 * 60_000L
-            if (recent) {
-                startLocalAction(clean, ActionRequest(
-                    ActionExecutor.TYPE_PLAY_MEDIA, "", last, TargetApp.YOUTUBE.id
-                ))
-            } else {
-                listenAfterSpeak = lastWasVoice
-                localExchange(clean, "شنو أشغّل لك؟ قول اسم الأغنية أو السورة.")
-            }
+            listenAfterSpeak = lastWasVoice
+            localExchange(clean, "شنو أشغّل لك؟ قول اسم الأغنية أو السورة.")
             return
         }
 
@@ -781,16 +945,8 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         }, 200)
     }
 
-    private val hallucinations = listOf(
-        "اشتركوا في القناة", "اشترك في القناة", "شكرا للمشاهدة", "شكرا لمشاهدتكم",
-        "ترجمة نانسي قنقر", "لا تنسوا الاشتراك", "تابعونا", "موسيقى"
-    ).map { LocalCommands.normalize(it) }
-
-    /** Whisper يختلق أحيانًا جملًا مألوفة من الضجيج؛ نتجاهلها. */
-    private fun isHallucination(text: String): Boolean {
-        val n = LocalCommands.normalize(text)
-        return n.isEmpty() || hallucinations.any { n == it || (it.contains(" ") && n.contains(it)) }
-    }
+    /** Whisper يختلق أحيانًا جملًا مألوفة من الضجيج؛ نستخدم الفلتر الموحّد في WakeVerify. */
+    private fun isHallucination(text: String): Boolean = WakeVerify.isHallucination(text)
 
     /** لم نسمع أو لم نفهم: انطق ذلك ثم استمع من جديد (مرتين على الأكثر حتى لا تُستنزف البطارية والحصة). */
     private fun retryListening(message: String) {
@@ -864,7 +1020,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private fun onAiFailure(kind: AiException.Kind) {
         DebugLog.add(this, "خطأ", "ai/stt kind=$kind ${AiClient.lastChatDiagnostic}")
-        val message = UiText.aiError(this, kind)
+        val message = if (kind == AiException.Kind.NO_INTERNET) {
+            "ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة."
+        } else {
+            UiText.aiError(this, kind)
+        }
         if (kind == AiException.Kind.NOT_CONFIGURED || kind == AiException.Kind.UNAUTHORIZED) {
             showError(message, getString(R.string.open_settings)) { startActivity(Intent(this, SettingsActivity::class.java)) }
         } else {
@@ -874,6 +1034,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private fun deliverReply(m: ChatMessage) {
         appendMessage(m)
+        lastSpokenText = m.content
+        lastSpokenAtMs = System.currentTimeMillis()
+        if (m.content.isNotBlank() && m.content != "ما قلت شي قبل شوي.") {
+            lastReplyForRepeat = m.content
+        }
         if (prefs.speakReplies || pendingPlan != null) {
             setState(AssistantState.SPEAKING)
             tts.speak(m.content, prefs.speechRate, prefs.pitch)
@@ -895,7 +1060,88 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     private fun maybeAutoListen() {
-        if (listenAfterSpeak || (prefs.autoListen && lastWasVoice)) requestListening()
+        val shouldListen = listenAfterSpeak && !Net.isInCall(this)
+        listenAfterSpeak = false
+        if (shouldListen) requestListening()
+    }
+
+    /** يعرض زر «ثبّت التحديث» كبيرًا ومتوافقًا مع TalkBack ويعلن مرة واحدة فقط عند الفراغ. */
+    private fun refreshUpdateUi(announceIfReady: Boolean) {
+        try {
+            val pending = AppUpdater.getPendingUpdate(this)
+            val container = root as? LinearLayout
+            if (pending == null) {
+                installUpdateButton?.visibility = View.GONE
+                return
+            }
+            if (installUpdateButton == null && container != null) {
+                val density = resources.displayMetrics.density
+                val margin = (10 * density).toInt()
+                val btn = Button(this).apply {
+                    minHeight = (52 * density).toInt()
+                    textSize = 17f
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(margin, 0, margin, margin / 2) }
+                    setOnClickListener { triggerUpdateInstall() }
+                }
+                val insertAt = (container.indexOfChild(statusBar) + 1).coerceIn(0, container.childCount)
+                container.addView(btn, insertAt)
+                installUpdateButton = btn
+            }
+            installUpdateButton?.apply {
+                text = "ثبّت التحديث ${pending.versionName}"
+                contentDescription = "ثبّت التحديث الجديد رقم ${pending.versionName} لتطبيق مساعدي"
+                visibility = View.VISIBLE
+            }
+            val busy = state != AssistantState.IDLE ||
+                Net.isInCall(this) ||
+                pendingPlan != null ||
+                dialogueState != null ||
+                pendingDangerous != null ||
+                pendingCancelConfirm ||
+                pendingUpdateConfirm ||
+                usingRecorder ||
+                recorder.isRecording ||
+                MosaediAccessibilityService.hasActiveTask()
+            if (announceIfReady && !busy && AppUpdater.shouldAnnounce(this)) {
+                AppUpdater.markAnnounced(this, pending.versionCode)
+                pendingUpdateConfirm = true
+                listenAfterSpeak = prefs.speakReplies
+                localAnnounce(AppUpdater.ANNOUNCEMENT_TEXT)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun triggerUpdateInstall() {
+        when (AppUpdater.installUpdate(this)) {
+            is AppUpdater.InstallOutcome.Started -> {
+                DebugLog.add(this, "update", "فُتحت نافذة تثبيت التحديث")
+            }
+            is AppUpdater.InstallOutcome.NeedsPermission -> {
+                localAnnounce(AppUpdater.PERMISSION_GUIDANCE)
+                if (AppUpdater.shouldAskInstallPermission(this)) {
+                    waitingInstallPermission = true
+                    uiHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            val opened = AppUpdater.openInstallPermissionSettings(this)
+                            if (!opened) {
+                                waitingInstallPermission = false
+                                localAnnounce(AppUpdater.PERMISSION_DENIED_TEXT)
+                            }
+                        }
+                    }, 1_800L)
+                }
+            }
+            is AppUpdater.InstallOutcome.NoPendingUpdate -> {
+                installUpdateButton?.visibility = View.GONE
+            }
+            is AppUpdater.InstallOutcome.Failed -> {
+                localAnnounce("تعذر فتح التثبيت الآن. جرّب من الإعدادات لاحقًا.")
+            }
+        }
     }
 
     // ───────────── الأوامر المحلية ─────────────
@@ -1013,6 +1259,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                     DebugLog.add(this, "stt", "طول النص=${text.length} (wav=${wav.size / 1024}KB)")
                     if (text.isBlank() || isHallucination(text)) {
                         retryListening(getString(R.string.err_didnt_understand))
+                    } else if (System.currentTimeMillis() - lastSpokenAtMs < 25_000L &&
+                        CommandIsolation.isEchoOfLastSpoken(text, lastSpokenText)
+                    ) {
+                        DebugLog.add(this, "echo", "تُجاهل صدى صوت المساعد (main)")
+                        setState(AssistantState.IDLE)
                     } else {
                         submit(text, fromVoice = true)
                     }
@@ -1051,6 +1302,13 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     override fun onResult(text: String) {
         setMicForeground(false)
         vibrate(45)
+        if (System.currentTimeMillis() - lastSpokenAtMs < 25_000L &&
+            CommandIsolation.isEchoOfLastSpoken(text, lastSpokenText)
+        ) {
+            DebugLog.add(this, "echo", "تُجاهل صدى صوت المساعد (main-system-stt)")
+            setState(AssistantState.IDLE)
+            return
+        }
         submit(text, fromVoice = true)
     }
 
@@ -1085,7 +1343,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     override fun onSpeakDone() {
         if (state == AssistantState.SPEAKING) {
             setState(AssistantState.IDLE)
-            maybeAutoListen()
+            uiHandler.removeCallbacks(autoListenRunnable)
+            if (listenAfterSpeak) {
+                // فاصل أمان بعد انتهاء النطق قبل فتح الميكروفون لتجنب الصدى
+                uiHandler.postDelayed(autoListenRunnable, 700L)
+            }
         }
     }
 
@@ -1195,7 +1457,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             // ويقرأه المساعد فقط عند مناداته وطلب القراءة.
             return false
         }
-        private const val MAX_SILENT_RETRIES = 2
+        private const val MAX_SILENT_RETRIES = 1
         private const val HISTORY_LIMIT = 20
         private const val TITLE_LENGTH = 40
     }

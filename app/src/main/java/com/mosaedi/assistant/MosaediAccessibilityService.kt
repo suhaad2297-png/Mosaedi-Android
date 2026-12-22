@@ -46,7 +46,7 @@ enum class MessengerApp(val displayName: String, val packages: Set<String>) {
     BOTIM("بوتيم", setOf("im.thebot.messenger"))
 }
 
-enum class A11yTaskKind { SEND_MESSAGE, VOICE_CALL, PLAY_YOUTUBE, OPEN_CHAT }
+enum class A11yTaskKind { SEND_MESSAGE, VOICE_CALL, VIDEO_CALL, PLAY_YOUTUBE, OPEN_CHAT }
 
 /**
  * مهمة واحدة مؤكَّدة من المستخدم تنفذها خدمة الوصول داخل تطبيق آخر.
@@ -280,6 +280,24 @@ object YoutubePick {
                 .thenBy { -it.value.top }
         )?.index ?: -1
     }
+
+    /**
+     * فهرس أقرب نتيجة غير إعلانية بتشابه جزئي >= 50٪ لاقتراحها صوتيًا فقط
+     * (لا تُشغَّل تلقائيًا بدون تأكيد المستخدم)، أو -1 إن لم توجد.
+     */
+    fun nearMatchIndex(query: String, candidates: List<Candidate>): Int {
+        if (query.isBlank()) return -1
+        val usable = candidates.withIndex().filter {
+            !it.value.isAd && !isAdLabel(it.value.label) && !isSuggestionLabel(it.value.label)
+        }
+        return usable
+            .map { it to TitleMatching.queryScore(query, it.value.label) }
+            .filter { it.second >= 0.5 }
+            .maxWithOrNull(
+                compareBy<Pair<IndexedValue<Candidate>, Double>> { it.second }
+                    .thenBy { -it.first.value.top }
+            )?.first?.index ?: -1
+    }
 }
 
 class MosaediAccessibilityService : AccessibilityService() {
@@ -309,6 +327,7 @@ class MosaediAccessibilityService : AccessibilityService() {
     private var ytStartedAt = 0L
     private var ytLastScrollAt = 0L
     private val ytBlacklist = HashSet<String>()
+    private val ytSeenCandidates = LinkedHashMap<String, YoutubePick.Candidate>()
     private var adAnnounced = false
     private var clickedVideoLabel = ""
 
@@ -385,6 +404,7 @@ class MosaediAccessibilityService : AccessibilityService() {
         ytScrolls = 0
         ytLastScrollAt = 0L
         ytBlacklist.clear()
+        ytSeenCandidates.clear()
         adAnnounced = false
         clickedVideoLabel = ""
         main.removeCallbacks(poller)
@@ -430,6 +450,7 @@ class MosaediAccessibilityService : AccessibilityService() {
         val s = spec ?: return
         val now = SystemClock.elapsedRealtime()
         if (now > deadline) {
+            if (trySuggestYoutubeNearMatch(s)) return
             fail(timeoutMessage(s))
             return
         }
@@ -456,8 +477,8 @@ class MosaediAccessibilityService : AccessibilityService() {
             "ضغطت زر الإرسال في ${s.app?.displayName} لكن لم أتأكد أن الرسالة وصلت. تحقق بنفسك أو حاول مرة أخرى."
         stage == Stage.CALL_CHOOSE ->
             "فتحت محادثة ${displayContact(s)} في ${s.app?.displayName} وضغطت زر الاتصال، لكن لم أتأكد أن المكالمة بدأت."
-        s.kind == A11yTaskKind.VOICE_CALL ->
-            "لم أستطع بدء مكالمة ${s.app?.displayName} مع ${displayContact(s)}. ربما تغيّرت واجهة التطبيق. لم أتصل بأحد."
+        s.kind == A11yTaskKind.VOICE_CALL || s.kind == A11yTaskKind.VIDEO_CALL ->
+            "ما قدرت أتصل بـ ${displayContact(s)}، افتح ${s.app?.displayName} وجرّب."
         s.kind == A11yTaskKind.OPEN_CHAT ->
             "لم أجد محادثة ${displayContact(s)} في ${s.app?.displayName} أو لم أتأكد من عنوانها. لم أفتح محادثة أحد."
         else ->
@@ -659,9 +680,15 @@ class MosaediAccessibilityService : AccessibilityService() {
             fail("عنوان المحادثة لا يطابق ${displayContact(s)}، فلم أتصل.")
             return
         }
-        // زر مكالمة صوتية صريح أولًا، ثم زر اتصال عام (قد يفتح خيار صوتي/فيديو)
-        val btn = findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
-            ?: findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+        val isVideo = s.kind == A11yTaskKind.VIDEO_CALL
+        val btn = if (isVideo) {
+            findByHints(root, VIDEO_CALL_HINTS, VOICE_ONLY_WORDS)
+                ?: findByViewId(root, VIDEO_CALL_VIEW_IDS)
+        } else {
+            findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
+                ?: findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+                ?: findByViewId(root, VOICE_CALL_VIEW_IDS)
+        }
         if (btn != null && click(btn)) {
             callClickedAt = SystemClock.elapsedRealtime()
             stage = Stage.CALL_CHOOSE
@@ -679,20 +706,32 @@ class MosaediAccessibilityService : AccessibilityService() {
     }
 
     private fun callChoose(s: A11yTaskSpec, root: AccessibilityNodeInfo, now: Long) {
+        val isVideo = s.kind == A11yTaskKind.VIDEO_CALL
         if (hasLabel(root, CALL_ACTIVE_HINTS)) {
             clearTask()
-            DebugLog.add(this, "a11y", "بدأت مكالمة app=${s.app}")
-            speakThen("بدأ الاتصال بـ ${displayContact(s)} عبر ${s.app?.displayName}.", null)
+            DebugLog.add(this, "a11y", "بدأت مكالمة app=${s.app} video=$isVideo")
+            val kindLabel = if (isVideo) "مكالمة الفيديو" else "الاتصال"
+            speakThen("بدأ $kindLabel بـ ${displayContact(s)} عبر ${s.app?.displayName}.", null)
             return
         }
-        // قائمة اختيار: صوتي لا فيديو أبدًا
-        val voiceOption = findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
-        if (voiceOption != null && click(voiceOption)) {
+        val option = if (isVideo) {
+            findByHints(root, VIDEO_CALL_HINTS, VOICE_ONLY_WORDS)
+                ?: findByViewId(root, VIDEO_CALL_VIEW_IDS)
+        } else {
+            // قائمة اختيار: صوتي لا فيديو أبدًا
+            findByHints(root, VOICE_CALL_HINTS, VIDEO_WORDS)
+                ?: findByViewId(root, VOICE_CALL_VIEW_IDS)
+        }
+        if (option != null && click(option)) {
             callClickedAt = now
             return
         }
         // نافذة تأكيد مكالمة: «اتصال/Call» فقط، ولا ننقر «موافق/OK» أبدًا
-        val confirm = findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+        val confirm = if (isVideo) {
+            findByHints(root, CALL_HINTS, VOICE_ONLY_WORDS, exactOnly = true)
+        } else {
+            findByHints(root, CALL_HINTS, VIDEO_WORDS, exactOnly = true)
+        }
         if (confirm != null && now - callClickedAt > 600 && click(confirm)) {
             callClickedAt = now
             return
@@ -817,6 +856,10 @@ class MosaediAccessibilityService : AccessibilityService() {
         val cards = youtubeCards(root)
             .filter { TitleMatching.normalizeName(it.second.label) !in ytBlacklist }
         val candidates = cards.map { it.second }
+        for (c in candidates) {
+            val key = TitleMatching.normalizeName(c.label)
+            if (key.isNotBlank() && key !in ytSeenCandidates) ytSeenCandidates[key] = c
+        }
         val pick = YoutubePick.pickIndex(s.query, candidates)
         if (pick >= 0) {
             val (node, candidate) = cards[pick]
@@ -839,6 +882,27 @@ class MosaediAccessibilityService : AccessibilityService() {
                 ytLastScrollAt = now
             }
         }
+    }
+
+    /** إن لم يوجد تطابق صارم لكن وُجدت نتيجة قريبة >= 50٪، نسأل المستخدم ولا نشغّلها تلقائيًا. */
+    private fun trySuggestYoutubeNearMatch(s: A11yTaskSpec): Boolean {
+        if (s.kind != A11yTaskKind.PLAY_YOUTUBE || stage != Stage.YT_RESULTS) return false
+        val seen = ytSeenCandidates.values.toList()
+        val nearIdx = YoutubePick.nearMatchIndex(s.query, seen)
+        if (nearIdx < 0) return false
+        val rawTitle = seen[nearIdx].label
+        val title = rawTitle.split(" | ", " - ", " — ").firstOrNull()?.trim()?.take(80)
+            ?.takeIf { it.isNotBlank() } ?: rawTitle.take(80)
+        clearTask()
+        DebugLog.add(this, "a11y", "اقتراح نتيجة يوتيوب قريبة دون تشغيل تلقائي")
+        val listener = youtubeSuggestionListener
+        if (listener != null) {
+            listener.invoke(title)
+        } else {
+            val prompt = "لقيت $title، أشغّله؟ قل أيوه أو لا."
+            speakThen(prompt) { returnToApp(RESULT_FAILED, prompt) }
+        }
+        return true
     }
 
     /** زر تخطي حقيقي، لا نص عدّاد «سيتم التخطي بعد…». */
@@ -1190,6 +1254,23 @@ class MosaediAccessibilityService : AccessibilityService() {
         )
     }
 
+    /** بحث احتياطي بمعرّف العنصر (viewIdResourceName) عندما تتغير أوصاف TalkBack في واتساب/إيمو/بوتيم. */
+    private fun findByViewId(
+        root: AccessibilityNodeInfo,
+        idSuffixes: List<String>
+    ): AccessibilityNodeInfo? {
+        val matches = collectNodes(root).filter { node ->
+            if (!node.isVisibleToUser || node.isEditable || node.isPassword) return@filter false
+            val id = node.viewIdResourceName?.lowercase() ?: return@filter false
+            val name = id.substringAfter(":id/", id)
+            idSuffixes.any { suf -> name == suf || name.contains(suf) }
+        }
+        return matches.minWithOrNull(
+            compareBy<AccessibilityNodeInfo> { if (hasClickableAncestor(it)) 0 else 1 }
+                .thenBy { boundsHeight(it) }
+        )
+    }
+
     private fun hasClickableAncestor(node: AccessibilityNodeInfo): Boolean {
         var n: AccessibilityNodeInfo? = node
         while (n != null) {
@@ -1285,13 +1366,26 @@ class MosaediAccessibilityService : AccessibilityService() {
          */
         @Volatile var dangerousActionConfirmer: ((label: String, proceed: (Boolean) -> Unit) -> Unit)? = null
 
+        /** يُبلَّغ المساعد عندما يجد يوتيوب نتيجة قريبة (>= 50٪) لسؤال المستخدم قبل التشغيل. */
+        @Volatile var youtubeSuggestionListener: ((title: String) -> Unit)? = null
+
         private val SEARCH_HINTS = listOf("بحث", "ابحث", "search")
         private val SEND_HINTS = listOf("إرسال", "ارسال", "send")
         private val CALL_HINTS = listOf("اتصال", "اتصل", "مكالمة", "call")
         private val VOICE_CALL_HINTS = listOf(
             "اتصال صوتي", "مكالمة صوتية", "مكالمه صوتيه", "voice call", "audio call"
         )
+        private val VIDEO_CALL_HINTS = listOf(
+            "اتصال فيديو", "مكالمة فيديو", "مكالمه فيديو", "video call", "فيديو"
+        )
+        private val VOICE_ONLY_WORDS = listOf("صوتي", "صوتية", "صوتيه", "voice", "audio")
         private val VIDEO_WORDS = listOf("فيديو", "video")
+        private val VOICE_CALL_VIEW_IDS = listOf(
+            "voice_call", "audio_call", "menuitem_conversations_voice_call", "call_btn", "action_voice_call"
+        )
+        private val VIDEO_CALL_VIEW_IDS = listOf(
+            "video_call", "menuitem_conversations_video_call", "action_video_call", "btn_video_call"
+        )
         private val MENU_HINTS = listOf("المزيد من الخيارات", "more options", "خيارات إضافية")
         private val SKIP_HINTS = listOf("تخطي الإعلان", "تخطي الاعلان", "skip ad", "skip ads", "تخطي", "skip")
         private val CALL_ACTIVE_HINTS = listOf(

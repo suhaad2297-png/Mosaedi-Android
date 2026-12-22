@@ -24,6 +24,8 @@
     <uses-permission android:name="android.permission.SEND_SMS" />
     <!-- اهتزاز قصير يبين بدء/انتهاء الاستماع لمستخدم كفيف -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- تثبيت تحديثات المساعد التي ينزّلها التطبيق نفسه من GitHub Releases بعد تأكيد المستخدم -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
@@ -167,5 +169,22 @@
                 android:name="android.service.notification.default_filter_types"
                 android:value="alerting" />
         </service>
+
+        <!-- مشاركة ملف APK المحدّث داخل مجلد التطبيق الخاص فقط مع مثبت النظام -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- فحص التحديثات كل 12 ساعة في الخلفية (JobScheduler مدمج بلا مكتبات خارجية) -->
+        <service
+            android:name=".AppUpdateJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

@@ -216,19 +216,19 @@ object CommandParser {
 
     // ───────────────────────── مفردات الأوامر ─────────────────────────
 
-    private val fillers = norm("يا", "ممكن", "لو", "سمحت", "من", "فضلك", "عايز", "عاوز",
-        "داير", "دايره", "ابي", "ابغى", "ابغي", "اريد", "بسرعة", "هسي", "دلوقتي", "الحين", "الان")
+    private val fillers = norm("يا", "ممكن", "لو", "سمحت", "من", "فضلك", "عايز", "عاوز", "عايزني",
+        "داير", "دايره", "دايرني", "ابي", "ابغى", "ابغي", "اريد", "بسرعة", "هسي", "دلوقتي", "الحين", "الان")
     private val pronouns = norm("ليهو", "ليها", "ليه", "لها", "له", "ليهم", "ليهن", "هو", "هي")
     private val meWords = norm("لي", "ليا", "لينا", "لنا")
     private val preps = norm("على", "علي", "ع", "الى", "الي", "ل", "ب", "مع", "عبر", "في", "من", "خلال", "عن")
 
     private val callTriggers = norm(
-        "دق", "ادق", "اضرب", "اتصل", "اتصلي", "كلم", "اكلم", "كلّم", "رن", "اتكلم", "خابر", "خابري"
+        "دق", "ادق", "اضرب", "اتصل", "اتصلي", "كلم", "اكلم", "كلّم", "رن", "اتكلم", "خابر", "خابري", "اديني", "أديني"
     )
     private val messageTriggers = norm(
         "رسل", "ارسل", "أرسل", "ودي", "ودّي", "ابعت", "ابعث", "ابعتلي", "رسلي", "ارسلي"
     )
-    private val openTriggers = norm("افتح", "فتح", "وديني", "ادخل", "روح", "شغل", "اشغل")
+    private val openTriggers = norm("افتح", "فتح", "وديني", "اديني", "أديني", "ادخل", "روح", "شغل", "اشغل")
     // «شغف/اشغف» خطأ تعرف صوتي شائع عن «شغّل» ظهر في اختبار حقيقي
     private val playTriggers = norm("شغل", "اشغل", "شغلي", "شغلني", "شغله", "شغلها", "شغف", "اشغف", "شغفي", "اسمع", "سمعني", "ابحث", "دور")
     private val negations = norm("ما", "لا", "مش", "مو", "مب")
@@ -496,14 +496,21 @@ object CommandParser {
         if (toks.size > 10 &&
             ContactResolver.parseSpelledNameVariants(toks.joinToString(" ") { it.original }).isEmpty()
         ) return null
-        val idx = toks.indexOfFirst { it.norm in callTriggers }
+        val videoWords = norm("فيديو", "كاميرا", "video", "مرئيه", "مرئية")
+        val nounVideoIdx = toks.indexOfFirst { it.norm in norm("مكالمة", "مكالمه", "اتصال") }
+        val hasNounVideo = nounVideoIdx in 0..3 &&
+            nounVideoIdx + 1 < toks.size && toks[nounVideoIdx + 1].norm in videoWords
+        val idx = toks.indexOfFirst { it.norm in callTriggers }.let { found ->
+            if (found >= 0) found else if (hasNounVideo) nounVideoIdx else -1
+        }
         if (idx < 0 || idx > 3 || isNegated(toks, idx)) return null
         val rest = toks.drop(idx + 1)
         val (app, appIdx) = findApp(rest)
+        val isVideo = rest.any { it.norm in videoWords }
         val contactToks = rest.filterIndexed { i, _ -> i !in appIdx }
-            .filter { it.norm !in norm("مكالمة", "مكالمه") }
+            .filter { it.norm !in norm("مكالمة", "مكالمه", "صوت", "صوتية", "صوتيه") && it.norm !in videoWords }
         val contact = contactFrom(contactToks, allowBa = true)
-        return LocalIntent.Call(contact, app)
+        return LocalIntent.Call(contact, app, video = isVideo)
     }
 
     // ───────────────────────── واجهات توافقية قديمة ─────────────────────────
@@ -517,10 +524,13 @@ object CommandParser {
     fun parseCall(input: String): ActionRequest? {
         val intent = parseIntent(input) as? LocalIntent.Call ?: return null
         val contact = intent.contact ?: return null
-        val type = when (intent.app) {
-            TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_CALL
-            TargetApp.BOTIM -> "botim_call"
-            TargetApp.IMO -> "imo_call"
+        val type = when {
+            intent.video && intent.app == TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_VIDEO_CALL
+            intent.video && intent.app == TargetApp.BOTIM -> ActionExecutor.TYPE_BOTIM_VIDEO_CALL
+            intent.video && intent.app == TargetApp.IMO -> ActionExecutor.TYPE_IMO_VIDEO_CALL
+            intent.app == TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_CALL
+            intent.app == TargetApp.BOTIM -> "botim_call"
+            intent.app == TargetApp.IMO -> "imo_call"
             else -> ActionExecutor.TYPE_CALL
         }
         return ActionRequest(type = type, contact = contact, text = "", app = intent.app?.id ?: "")
@@ -540,10 +550,13 @@ object CommandParser {
     fun toActionRequest(intent: LocalIntent): ActionRequest? = when (intent) {
         is LocalIntent.Call -> intent.contact?.let { contact ->
             ActionRequest(
-                type = when (intent.app) {
-                    TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_CALL
-                    TargetApp.BOTIM -> "botim_call"
-                    TargetApp.IMO -> "imo_call"
+                type = when {
+                    intent.video && intent.app == TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_VIDEO_CALL
+                    intent.video && intent.app == TargetApp.BOTIM -> ActionExecutor.TYPE_BOTIM_VIDEO_CALL
+                    intent.video && intent.app == TargetApp.IMO -> ActionExecutor.TYPE_IMO_VIDEO_CALL
+                    intent.app == TargetApp.WHATSAPP -> ActionExecutor.TYPE_WA_CALL
+                    intent.app == TargetApp.BOTIM -> "botim_call"
+                    intent.app == TargetApp.IMO -> "imo_call"
                     else -> ActionExecutor.TYPE_CALL
                 },
                 contact = contact, text = "", app = intent.app?.id ?: ""

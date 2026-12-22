@@ -139,6 +139,11 @@ class Prefs(context: Context) : ContactAliasStore {
         get() = sp.getLong(K_CONV, -1L)
         set(v) = sp.edit().putLong(K_CONV, v).apply()
 
+    /** اسم صوت النطق العربي المختار من الإعدادات (فارغ = اختيار تلقائي لأعلى جودة). */
+    var ttsVoiceName: String
+        get() = sp.getString(K_TTS_VOICE, "") ?: ""
+        set(v) = sp.edit().putString(K_TTS_VOICE, v.trim()).apply()
+
     /**
      * مدة الصمت (مللي ثانية) التي تنهي التسجيل بعد الكلام. أطول من المعتاد
      * لأن صوت المستخدم واطٍ ووقفاته أطول؛ قابلة للضبط من الإعدادات (1200..5000).
@@ -319,6 +324,7 @@ class Prefs(context: Context) : ContactAliasStore {
         private const val K_AUTO = "auto_listen"
         private const val K_RATE = "speech_rate"
         private const val K_PITCH = "pitch"
+        private const val K_TTS_VOICE = "tts_voice_name"
         private const val K_CONV = "current_conversation"
         private const val K_ALIASES = "contact_aliases_enc"
         private const val K_SILENCE = "silence_stop_ms"

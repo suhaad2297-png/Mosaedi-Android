@@ -64,7 +64,7 @@ enum class MediaKind { SURAH, QURAN, SONG, GENERAL }
  */
 sealed class LocalIntent {
     /** اتصال بشخص؛ [app] null = لم يُذكر تطبيق بعد. [contact] null = ضمير («دق ليهو») أو ناقص. */
-    data class Call(val contact: String?, val app: TargetApp?) : LocalIntent()
+    data class Call(val contact: String?, val app: TargetApp?, val video: Boolean = false) : LocalIntent()
 
     /** إرسال رسالة؛ [text] هو النص الأصلي كما نُطق قدر الإمكان. */
     data class SendMessage(val contact: String?, val app: TargetApp?, val text: String?) : LocalIntent()

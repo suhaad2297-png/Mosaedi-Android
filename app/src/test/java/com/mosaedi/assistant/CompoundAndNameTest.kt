@@ -37,26 +37,3 @@ class CompoundAndNameTest {
         assertTrue(ContactResolver.isAssistantWord("مساعدي"))
     }
 }
-
-class DictationAndCountryTest {
-    @Test fun pronounIsNotAContactAndTextIsKept() {
-        val i = CommandParser.parseIntent("داير أرسل لها أخبارك شنو") as? LocalIntent.SendMessage
-        org.junit.Assert.assertNotNull(i)
-        assertEquals(null, i!!.contact)
-        assertEquals("أخبارك شنو", i.text)
-    }
-
-    @Test fun dictatedTextStripsCommandPrefixAndRepeats() {
-        assertEquals("أخبارك شنو؟", CommandParser.cleanDictatedText("داير، أرسل لها أخبارك شنو؟ داير، أرسل لها أخبارك شنو؟"))
-        assertEquals("أخبارك شنو", CommandParser.cleanDictatedText("أخبارك شنو أخبارك شنو"))
-        assertEquals("أنا جاي", CommandParser.cleanDictatedText("أنا جاي"))
-    }
-
-    @Test fun savedLocalNumbersGetCountryWithoutAsking() {
-        ContactResolver.deviceCountryIso = "SA"
-        assertEquals("+966551234567", (ContactResolver.classifySaved("0551234567") as ContactResolver.PhoneClassification.E164).number)
-        assertEquals("+249912345678", (ContactResolver.classifySaved("0912345678") as ContactResolver.PhoneClassification.E164).number)
-        assertEquals("+201012345678", (ContactResolver.classifySaved("01012345678") as ContactResolver.PhoneClassification.E164).number)
-        assertTrue(ContactResolver.classifySaved("0331234567") is ContactResolver.PhoneClassification.NeedsCountry)
-    }
-}

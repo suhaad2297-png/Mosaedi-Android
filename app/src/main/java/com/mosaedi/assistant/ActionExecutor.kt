@@ -100,19 +100,22 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
 
         DebugLog.add(context, "contact", "نوع=${action.type} maybe=$maybe")
         val app = messengerAppFor(action.type)
+        val spokenWho = if (direct != null) "الرقم ${Confirmation.spokenDigits(contact.name)}" else contact.name
         val confirm = if (maybe) {
-            context.getString(R.string.confirm_maybe, action.contact, contact.name)
+            context.getString(R.string.confirm_maybe, action.contact, spokenWho)
         } else when (action.type) {
-            TYPE_CALL -> context.getString(R.string.confirm_call, contact.name)
-            TYPE_SMS -> context.getString(R.string.confirm_sms, contact.name, action.text)
-            TYPE_WA_MESSAGE -> context.getString(R.string.confirm_wa_message, contact.name, action.text)
-            TYPE_WA_CALL -> context.getString(R.string.confirm_wa_call, contact.name)
+            TYPE_CALL -> context.getString(R.string.confirm_call, spokenWho)
+            TYPE_SMS -> context.getString(R.string.confirm_sms, spokenWho, action.text)
+            TYPE_WA_MESSAGE -> context.getString(R.string.confirm_wa_message, spokenWho, action.text)
+            TYPE_WA_CALL -> context.getString(R.string.confirm_wa_call, spokenWho)
             TYPE_WA_OPEN_CHAT, TYPE_IMO_OPEN_CHAT, TYPE_BOTIM_OPEN_CHAT ->
-                "أفتح محادثة ${contact.name} في ${app?.displayName}؟ قول أيوه للفتح، أو لا للإلغاء."
+                "أفتح محادثة $spokenWho عبر ${app?.displayName}؟ قل أيوه أو لا."
+            TYPE_WA_VIDEO_CALL, TYPE_IMO_VIDEO_CALL, TYPE_BOTIM_VIDEO_CALL ->
+                "أتصل بـ $spokenWho فيديو عبر ${app?.displayName}؟ قل أيوه أو لا."
             else -> if (action.type.endsWith("_message")) {
-                "سأرسل رسالة ${app?.displayName} إلى ${contact.name} تقول: ${action.text}. هل أرسلها؟ قل نعم أو لا."
+                "أرسل لـ $spokenWho عبر ${app?.displayName}: «${action.text}»؟ قل أيوه أو لا."
             } else {
-                "هل أتصل بـ ${contact.name} عبر ${app?.displayName}؟ قل نعم أو لا."
+                "أتصل بـ $spokenWho عبر ${app?.displayName}؟ قل أيوه أو لا."
             }
         }
         return Prepared.Ready(Plan(action, contact, confirm))
@@ -126,11 +129,14 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
             TYPE_CALL -> call(plan.contact!!)
             TYPE_SMS -> sms(plan.contact!!, plan.action.text)
             TYPE_WA_MESSAGE -> messengerMessage(MessengerApp.WHATSAPP, plan.contact!!, plan.action.text)
-            TYPE_WA_CALL -> messengerCall(MessengerApp.WHATSAPP, plan.contact!!)
+            TYPE_WA_CALL -> messengerCall(MessengerApp.WHATSAPP, plan.contact!!, video = false)
+            TYPE_WA_VIDEO_CALL -> messengerCall(MessengerApp.WHATSAPP, plan.contact!!, video = true)
             TYPE_IMO_MESSAGE -> messengerMessage(MessengerApp.IMO, plan.contact!!, plan.action.text)
-            TYPE_IMO_CALL -> messengerCall(MessengerApp.IMO, plan.contact!!)
+            TYPE_IMO_CALL -> messengerCall(MessengerApp.IMO, plan.contact!!, video = false)
+            TYPE_IMO_VIDEO_CALL -> messengerCall(MessengerApp.IMO, plan.contact!!, video = true)
             TYPE_BOTIM_MESSAGE -> messengerMessage(MessengerApp.BOTIM, plan.contact!!, plan.action.text)
-            TYPE_BOTIM_CALL -> messengerCall(MessengerApp.BOTIM, plan.contact!!)
+            TYPE_BOTIM_CALL -> messengerCall(MessengerApp.BOTIM, plan.contact!!, video = false)
+            TYPE_BOTIM_VIDEO_CALL -> messengerCall(MessengerApp.BOTIM, plan.contact!!, video = true)
             TYPE_WA_OPEN_CHAT -> messengerOpenChat(MessengerApp.WHATSAPP, plan.contact!!)
             TYPE_IMO_OPEN_CHAT -> messengerOpenChat(MessengerApp.IMO, plan.contact!!)
             TYPE_BOTIM_OPEN_CHAT -> messengerOpenChat(MessengerApp.BOTIM, plan.contact!!)
@@ -283,22 +289,24 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
         )
     }
 
-    private fun messengerCall(app: MessengerApp, c: ContactResolver.Contact): Outcome {
+    private fun messengerCall(app: MessengerApp, c: ContactResolver.Contact, video: Boolean = false): Outcome {
         val pkg = installedPackage(app) ?: return missingOutcome(app)
         val auto = MosaediAccessibilityService.isEnabled(context)
+        val callLabel = if (video) "مكالمة فيديو" else "المكالمة الصوتية"
         if (app == MessengerApp.WHATSAPP && !auto) {
             // بلا خدمة وصول: صف بيانات واتساب قد يبدأ المكالمة في بعض الأجهزة
             // وقد يفتح المحادثة فقط في أخرى، فلا ندّعي أن الاتصال بدأ
-            val data = ContactResolver.findWhatsAppCallData(context, c.id)
+            val mime = if (video) ContactResolver.WHATSAPP_VIDEO_CALL_MIME else ContactResolver.WHATSAPP_CALL_MIME
+            val data = if (video) ContactResolver.findWhatsAppVideoCallData(context, c.id)
+                else ContactResolver.findWhatsAppCallData(context, c.id)
             if (data != null) {
                 start(
                     Intent(Intent.ACTION_VIEW)
-                        .setDataAndType(data, ContactResolver.WHATSAPP_CALL_MIME)
+                        .setDataAndType(data, mime)
                         .setPackage(pkg)
                 )
                 return Outcome(
-                    "فتحت واتساب لاتصال ${c.name}، لكن بدون خدمة الوصول لا أستطيع التأكد أن المكالمة بدأت. " +
-                        "إن ظهرت المحادثة فقط اضغط زر الاتصال الصوتي."
+                    "فتحت واتساب ل$callLabel مع ${c.name}، لكن بدون خدمة الوصول ما أقدر أتأكد إن المكالمة بدأت."
                 )
             }
             val intent = whatsappChatIntent(pkg, c, null)
@@ -307,7 +315,7 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
             return Outcome(context.getString(R.string.act_wa_call_manual, c.name))
         }
         val launch: Intent = if (app == MessengerApp.WHATSAPP) {
-            // المسار الأساسي: محادثة الشخص برقمه، ثم زر المكالمة الصوتية داخلها
+            // المسار الأساسي: محادثة الشخص برقمه، ثم زر المكالمة الصوتية/الفيديو داخلها
             // عبر خدمة الوصول بعد التحقق من عنوان المحادثة (لا فتح التطبيق فقط)
             whatsappChatIntent(pkg, c, null)
                 ?: return Outcome(context.getString(R.string.act_bad_number, c.name), false)
@@ -318,7 +326,7 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
         if (auto) {
             MosaediAccessibilityService.expect(
                 A11yTaskSpec(
-                    kind = A11yTaskKind.VOICE_CALL,
+                    kind = if (video) A11yTaskKind.VIDEO_CALL else A11yTaskKind.VOICE_CALL,
                     app = app,
                     expectedNames = listOf(c.name) + ContactResolver.transliterationVariants(c.name),
                     expectedNumber = c.number,
@@ -329,9 +337,9 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
         start(launch)
         return Outcome(
             if (auto) {
-                "فتحت ${app.displayName} وسأتحقق من محادثة ${c.name} ثم أضغط زر المكالمة الصوتية."
+                "فتحت ${app.displayName} وراح أتصل بـ ${c.name} $callLabel."
             } else {
-                "فتحت ${app.displayName} فقط. بدون خدمة الوصول لا أستطيع الاتصال بـ ${c.name} تلقائيًا."
+                "فتحت ${app.displayName} فقط. بدون خدمة الوصول ما أقدر أتصل بـ ${c.name} تلقائيًا."
             }
         )
     }
@@ -461,10 +469,13 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
         const val TYPE_SMS = "sms"
         const val TYPE_WA_MESSAGE = "whatsapp_message"
         const val TYPE_WA_CALL = "whatsapp_call"
+        const val TYPE_WA_VIDEO_CALL = "whatsapp_video_call"
         const val TYPE_IMO_MESSAGE = "imo_message"
         const val TYPE_IMO_CALL = "imo_call"
+        const val TYPE_IMO_VIDEO_CALL = "imo_video_call"
         const val TYPE_BOTIM_MESSAGE = "botim_message"
         const val TYPE_BOTIM_CALL = "botim_call"
+        const val TYPE_BOTIM_VIDEO_CALL = "botim_video_call"
         const val TYPE_WA_OPEN_CHAT = "whatsapp_open_chat"
         const val TYPE_IMO_OPEN_CHAT = "imo_open_chat"
         const val TYPE_BOTIM_OPEN_CHAT = "botim_open_chat"
@@ -485,20 +496,26 @@ class ActionExecutor(private val context: Context, private val aliasStore: Conta
         @Volatile var smsResultListener: ((success: Boolean?, contactName: String) -> Unit)? = null
 
         private val CONTACT_TYPES = setOf(
-            TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL,
-            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL,
+            TYPE_CALL, TYPE_SMS, TYPE_WA_MESSAGE, TYPE_WA_CALL, TYPE_WA_VIDEO_CALL,
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_IMO_VIDEO_CALL,
+            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL, TYPE_BOTIM_VIDEO_CALL,
             TYPE_WA_OPEN_CHAT, TYPE_IMO_OPEN_CHAT, TYPE_BOTIM_OPEN_CHAT
         )
 
         fun messengerAppFor(type: String): MessengerApp? = when (type) {
-            TYPE_WA_MESSAGE, TYPE_WA_CALL, TYPE_WA_OPEN_CHAT -> MessengerApp.WHATSAPP
-            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_IMO_OPEN_CHAT -> MessengerApp.IMO
-            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL, TYPE_BOTIM_OPEN_CHAT -> MessengerApp.BOTIM
+            TYPE_WA_MESSAGE, TYPE_WA_CALL, TYPE_WA_VIDEO_CALL, TYPE_WA_OPEN_CHAT -> MessengerApp.WHATSAPP
+            TYPE_IMO_MESSAGE, TYPE_IMO_CALL, TYPE_IMO_VIDEO_CALL, TYPE_IMO_OPEN_CHAT -> MessengerApp.IMO
+            TYPE_BOTIM_MESSAGE, TYPE_BOTIM_CALL, TYPE_BOTIM_VIDEO_CALL, TYPE_BOTIM_OPEN_CHAT -> MessengerApp.BOTIM
             else -> null
         }
 
         // أسماء معروفة بحزمها؛ BOTIM im.thebot.messenger غير مؤكدة من جهاز حقيقي بعد
         private val ALIASES = linkedMapOf(
+            "واتساب بزنس" to "com.whatsapp.w4b",
+            "واتساب اعمال" to "com.whatsapp.w4b",
+            "واتساب أعمال" to "com.whatsapp.w4b",
+            "whatsapp business" to "com.whatsapp.w4b",
+            "wa business" to "com.whatsapp.w4b",
             "واتساب" to "com.whatsapp",
             "الواتساب" to "com.whatsapp",
             "واتس" to "com.whatsapp",

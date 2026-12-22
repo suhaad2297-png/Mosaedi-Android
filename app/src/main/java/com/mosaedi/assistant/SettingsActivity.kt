@@ -56,6 +56,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     private var wakeTestResult: TextView? = null
     private var developerMode = false
     private var safeCheckResult: TextView? = null
+    private var updateStatusView: TextView? = null
+    private var waitingInstallPermission = false
     private var ttsReadyState: Boolean? = null
     private var ttsArabicState: Boolean? = null
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -433,6 +435,46 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
             setOnClickListener { showVoicePicker() }
         })
 
+        // التحديث التلقائي ورقم الإصدار الحالي
+        container.addView(TextView(this).apply {
+            text = "التحديثات والإصدار"
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(20), 0, dp(4))
+        })
+        container.addView(TextView(this).apply {
+            text = "الإصدار الحالي: ${BuildConfig.VERSION_NAME} (رمز ${BuildConfig.VERSION_CODE})"
+            textSize = 16f
+            setPadding(0, 0, 0, dp(4))
+        })
+        val pendingUpdate = AppUpdater.getPendingUpdate(this)
+        val statusView = TextView(this).apply {
+            text = updateStatusView?.text ?: if (pendingUpdate != null) {
+                "يوجد تحديث جاهز: ${pendingUpdate.versionName}" +
+                    if (pendingUpdate.notes.isNotBlank()) " — ${pendingUpdate.notes}" else ""
+            } else ""
+            textSize = 15f
+            visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+            accessibilityLiveRegion = TextView.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        updateStatusView = statusView
+        container.addView(statusView)
+        if (pendingUpdate != null) {
+            container.addView(Button(this).apply {
+                text = "ثبّت التحديث ${pendingUpdate.versionName}"
+                contentDescription = "ثبّت التحديث الجديد رقم ${pendingUpdate.versionName}"
+                minHeight = dp(52)
+                setOnClickListener { installPendingFromSettings() }
+            })
+        }
+        container.addView(Button(this).apply {
+            text = "تحقق من التحديث الآن"
+            contentDescription = "تحقق من وجود تحديث جديد لتطبيق مساعدي الآن"
+            minHeight = dp(52)
+            setOnClickListener { checkForUpdatesManually() }
+        })
+
         if (BuildConfig.DEBUG && developerMode) container.addView(Button(this).apply {
             text = "حدّث تشخيص كلمة التنبيه"
             minHeight = dp(52)
@@ -592,6 +634,59 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         }
     }
 
+    /** فحص يدوي للتحديثات مع إعلان نصي وصوتي واضح. */
+    private fun checkForUpdatesManually() {
+        updateStatusView?.apply {
+            visibility = View.VISIBLE
+            text = "جارٍ التحقق من وجود تحديث…"
+        }
+        AppUpdater.checkAsync(this, force = true) { result ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val message = when (result) {
+                    is AppUpdater.CheckResult.UpdateReady ->
+                        "يوجد تحديث جاهز رقم ${result.update.versionName}. اضغط ثبّت التحديث."
+                    is AppUpdater.CheckResult.UpToDate ->
+                        "لديك أحدث إصدار (${result.currentVersionName})."
+                    is AppUpdater.CheckResult.NoNetwork ->
+                        "لا يوجد اتصال بالإنترنت حاليًا."
+                    is AppUpdater.CheckResult.Skipped ->
+                        "يجري التحقق الآن، انتظر قليلًا."
+                    is AppUpdater.CheckResult.Failed ->
+                        "تعذّر التحقق من التحديث حاليًا. حاول لاحقًا."
+                }
+                updateStatusView?.apply {
+                    visibility = View.VISIBLE
+                    text = message
+                }
+                tts.speak(message, prefs.speechRate, prefs.pitch)
+                if (result is AppUpdater.CheckResult.UpdateReady) refreshWizard()
+            }
+        }
+    }
+
+    private fun installPendingFromSettings() {
+        when (AppUpdater.installUpdate(this)) {
+            is AppUpdater.InstallOutcome.Started -> { /* فُتحت نافذة النظام */ }
+            is AppUpdater.InstallOutcome.NeedsPermission -> {
+                tts.speak(AppUpdater.PERMISSION_GUIDANCE, prefs.speechRate, prefs.pitch)
+                waitingInstallPermission = true
+                if (!AppUpdater.openInstallPermissionSettings(this)) {
+                    waitingInstallPermission = false
+                    tts.speak(AppUpdater.PERMISSION_DENIED_TEXT, prefs.speechRate, prefs.pitch)
+                }
+            }
+            is AppUpdater.InstallOutcome.NoPendingUpdate -> {
+                refreshWizard()
+            }
+            is AppUpdater.InstallOutcome.Failed -> {
+                val msg = "تعذّر فتح التثبيت الآن. حاول مرة ثانية."
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                tts.speak(msg, prefs.speechRate, prefs.pitch)
+            }
+        }
+    }
+
     // ───────── تسجيل كلمة التنبيه ─────────
 
     private fun enableWakeEngine() {
@@ -723,24 +818,18 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                                 match.reason
                             }
                         } catch (e: Exception) {
-                            stage2Reason = if (e is AiException && e.kind == AiException.Kind.RATE_LIMITED)
-                                "الخادم مشغول بطلبات كثيرة؛ انتظر دقيقة وأعد الاختبار"
-                            else "تعذر التحقق (${e.javaClass.simpleName})"
+                            stage2Reason = "تعذر التحقق (${e.javaClass.simpleName})"
                         } finally {
                             stage2Ms = System.currentTimeMillis() - startedAt
                         }
                     } else if (gate.pass) {
-                        stage2Reason = if (AiClient.normalizeBaseUrl(prefs.backendUrl) == null)
-                            "رابط الخادم غير مضبوط أو غير صالح؛ أدخله في الإعدادات"
-                        else "لا يوجد اتصال بالإنترنت الآن للمرحلة الثانية"
+                        stage2Reason = "لا خادم أو لا شبكة للمرحلة الثانية"
                     }
                     val outcome = WakeLoopHealth.testOutcome(
                         r.keyword, stage2Available, stage2Accepted, stage2Reason
                     )
                     val speechMs = (r.voicedRatio * r.durationMs).toLong()
-                    val loudNote = if (r.peak >= 32000)
-                        "الصوت عالٍ جدًا ومقصوص؛ ابتعد قليلًا عن الميكروفون أو خفّض صوتك. " else ""
-                    val audioSummary = loudNote + "مستوى الصوت: ذروة=${r.peak}، RMS=${r.rms.toInt()}، " +
+                    val audioSummary = "مستوى الصوت: ذروة=${r.peak}، RMS=${r.rms.toInt()}، " +
                         "مدة الكلام=${speechMs}ms من أصل ${r.durationMs}ms"
                     val stage1 = if (r.rejectReason.startsWith("المحرك المحلي غير متوفر"))
                         "المرحلة الأولى (محلي): غير متوفرة؛ ${r.rejectReason}"
@@ -765,8 +854,7 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                     val brief = if (outcome.success) {
                         "سمعت الاسم. جرّب المناداة من خارج التطبيق."
                     } else {
-                        "ما سمعت الاسم زين. ${outcome.reason}. " +
-                            (if (stage2Available) "الذي فهمه التحقق: «$stage2Text». " else "") + "$audioSummary."
+                        "ما سمعت الاسم زين. ${outcome.reason}. $audioSummary."
                     }
                     full to brief
                 } catch (t: Throwable) {
@@ -1084,6 +1172,14 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         super.onResume()
         // عودة من شاشات إعداد النظام: حدّث الحالة وأعد ضمان الخدمة
         ScreenOnService.ensureRunning(this)
+        if (waitingInstallPermission) {
+            waitingInstallPermission = false
+            if (AppUpdater.canRequestInstallPackages(this)) {
+                installPendingFromSettings()
+            } else {
+                tts.speak(AppUpdater.PERMISSION_DENIED_TEXT, prefs.speechRate, prefs.pitch)
+            }
+        }
         refreshAll()
     }
 

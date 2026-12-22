@@ -40,6 +40,7 @@ object ContactResolver {
     data class ScoredContact(val contact: ContactChoice, val score: Int, val matchedVia: String)
 
     const val WHATSAPP_CALL_MIME = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+    const val WHATSAPP_VIDEO_CALL_MIME = "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
 
     // ───────────────────────── أرقام الهاتف ─────────────────────────
 
@@ -558,11 +559,19 @@ object ContactResolver {
         setOf("فاطمه", "fatima", "fatimah", "fatma", "فاطمة"),
         setOf("مريم", "mariam", "maryam", "mariam", "ماريام"),
         setOf("سارة", "sarah", "sara", "ساره"),
-        setOf("نورة", "noura", "nora", "nura", "نوره"),
+        setOf("نورة", "noura", "nora", "nura", "نوره", "نورا"),
+        setOf("رؤى", "رؤي", "روي", "روا", "روى", "ruaa", "roaa", "rua", "roa", "roya"),
         setOf("هند", "hind"),
         setOf("هدى", "huda", "hoda", "هدي"),
         setOf("خديجة", "khadija", "khadijah", "خديجه"),
         setOf("عائشة", "aisha", "ayesha", "عايشه", "عائشه"),
+        setOf("روان", "rawan"),
+        setOf("شهد", "shahad", "shahd"),
+        setOf("رهف", "rahaf"),
+        setOf("ملاك", "malak"),
+        setOf("عبير", "abeer", "abir"),
+        setOf("خلود", "kholoud", "khulood"),
+        setOf("سلوى", "salwa"),
         setOf("زينب", "zainab", "zeinab", "zaynab"),
         setOf("ريم", "reem", "rim"),
         setOf("دانا", "dana"),
@@ -1025,6 +1034,28 @@ object ContactResolver {
                 arrayOf(ContactsContract.Data._ID),
                 "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
                 arrayOf(contactId.toString(), WHATSAPP_CALL_MIME),
+                null
+            )
+        } catch (e: SecurityException) {
+            null
+        } ?: return null
+        cursor.use { c ->
+            if (c.moveToFirst()) {
+                return Uri.parse("content://com.android.contacts/data/${c.getLong(0)}")
+            }
+        }
+        return null
+    }
+
+    /** يبحث عن صف بيانات واتساب (مكالمة فيديو) لجهة اتصال معيّنة. */
+    fun findWhatsAppVideoCallData(context: Context, contactId: Long): Uri? {
+        if (contactId <= 0) return null
+        val cursor = try {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                arrayOf(ContactsContract.Data._ID),
+                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(contactId.toString(), WHATSAPP_VIDEO_CALL_MIME),
                 null
             )
         } catch (e: SecurityException) {

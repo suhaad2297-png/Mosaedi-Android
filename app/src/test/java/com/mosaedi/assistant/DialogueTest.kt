@@ -135,23 +135,15 @@ class DialogueTest {
         assertEquals("+249183456789", t.state!!.phone!!.number)
     }
 
-    @Test fun savedLocalNumberWithClearFormatGetsCountryWithoutAsking() {
-        val local = ContactChoice(1, "أحمد محمد", listOf(PhoneOption("0912345678", "جوال", true)))
-        var t = ConversationDialogue.start(LocalIntent.SendMessage("أحمد", TargetApp.WHATSAPP, "سلام"), 0)
-        t = ConversationDialogue.onContactResolution(t.state!!, unique(local), 1_000)
-        assertEquals(DialogueStep.CONFIRM, t.state!!.step)
-        assertEquals("+249912345678", t.state!!.e164)
-    }
-
     @Test fun localNumberForWhatsappAsksCountrySudanSupported() {
-        val local = ContactChoice(1, "أحمد محمد", listOf(PhoneOption("0331234567", "جوال", true)))
+        val local = ContactChoice(1, "أحمد محمد", listOf(PhoneOption("0912345678", "جوال", true)))
         var t = ConversationDialogue.start(LocalIntent.SendMessage("أحمد", TargetApp.WHATSAPP, "سلام"), 0)
         t = ConversationDialogue.onContactResolution(t.state!!, unique(local), 1_000)
         assertEquals(DialogueStep.NEED_COUNTRY, t.state!!.step)
         assertTrue(t.prompt!!.contains("مفتاح الدولة"))
         t = ConversationDialogue.onInput(t.state!!, "السودان", 2_000)
         assertEquals(DialogueStep.CONFIRM, t.state!!.step)
-        assertEquals("+249331234567", t.state!!.e164)
+        assertEquals("+249912345678", t.state!!.e164)
     }
 
     @Test fun directInternationalNumberNeedsNoContactLookup() {

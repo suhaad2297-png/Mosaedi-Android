@@ -106,7 +106,16 @@ class BackgroundAssistant(
     private var recordingSessionId = 0L
     private var recordingReason: WakeVerify.ListenReason? = null
     private var noSpeechRetries = 0
+    private var unknownAnswerRetries = 0
+    private var pendingCancelConfirm = false
+    @Volatile private var lastReplyForRepeat: String = ""
+    @Volatile private var lastSpokenText: String = ""
+    @Volatile private var lastSpokenAtMs: Long = 0L
     @Volatile private var serverSttRetryAtMs = 0L
+
+    private val MAX_NO_SPEECH_RETRIES = 1
+    private val MAX_UNKNOWN_ANSWER_RETRIES = 1
+    private val ECHO_GUARD_AFTER_SPEAK_MS = 700L
 
     val state: AssistantStateMachine.State get() = machine.state
     val isWakeListening: Boolean get() = wakeThread != null
@@ -128,11 +137,15 @@ class BackgroundAssistant(
         // لا تصفير لحالة محرك حي: activate تُستدعى عند كل start-command،
         // وكانت تجعل التشخيص يقول «غير محمّل» والحلقة تعمل فعلًا.
         if (!wakePaused && !machine.isBusy) ensureWakeLoopSoon(reason)
+        MosaediAccessibilityService.youtubeSuggestionListener = { title ->
+            main.post { onYoutubeSuggestion(title) }
+        }
         startWatchdog()
         DebugLog.add(appContext, "wake", "تنشيط خلفي ($reason) محرك=sherpa-kws")
     }
 
     fun shutdown() {
+        MosaediAccessibilityService.youtubeSuggestionListener = null
         resetSessionContext("shutdown")
         stopWakeLoop(Diagnostics.EngineState.STOPPED)
         main.removeCallbacks(watchdog)
@@ -320,6 +333,8 @@ class BackgroundAssistant(
         queuedCommands.clear()
         queueDrainToken++
         noSpeechRetries = 0
+        unknownAnswerRetries = 0
+        pendingCancelConfirm = false
         if (closedId != 0L) Diagnostics.recordSession(closedId, reason, "أُغلقت وصُفّر سياقها")
     }
 
@@ -384,7 +399,8 @@ class BackgroundAssistant(
         }
         // محرك sherpa-onnx: يُبنى مرة في الحلقة ويُغذّى بثًا مستمرًا؛
         // لا عيّنات ولا بوابات نقر ترفض الصوت الحقيقي قبل الدرجة.
-        val detector: WakeDetector = SherpaWakeEngine.createOrFallback(appContext, prefs.assistantName)
+        val loopAssistantName = prefs.assistantName
+        val detector: WakeDetector = SherpaWakeEngine.createOrFallback(appContext, loopAssistantName)
         if (detector is CloudOnlyDetector) {
             // لا نقتل الحلقة: مقاطع الكلام + تحقق Whisper تعمل بدون النموذج المحلي
             Diagnostics.lastRejectReason = "المحرك المحلي غير متوفر (${detector.reason}); تحقق سحابي فقط"
@@ -453,6 +469,9 @@ class BackgroundAssistant(
                 Diagnostics.lastHeartbeatAt = System.currentTimeMillis()
                 if (machine.state != AssistantStateMachine.State.WAKE_LISTENING) {
                     return true
+                }
+                if (prefs.assistantName != loopAssistantName) {
+                    return false
                 }
                 if (Net.isInCall(appContext)) {
                     Thread.sleep(400)
@@ -752,8 +771,17 @@ class BackgroundAssistant(
         startWatchdog()
     }
 
-    /** نافذة متابعة ٦ ثوانٍ بعد سؤال يحتاج جوابًا، ثم تغلق. */
-    private fun startFollowUp() {
+    /** نافذة متابعة ٦ ثوانٍ بعد سؤال يحتاج جوابًا، ثم تغلق. لا يُفتح الميكروفون إلا بعد انتهاء النطق + فاصل أمان. */
+    private fun startFollowUp(attempt: Int = 0) {
+        val now = System.currentTimeMillis()
+        if ((ttsSpeaking || SpeechGuard.speaking || now < echoGuardUntil) && attempt < 20) {
+            val seq = sessionSeq
+            val wait = (echoGuardUntil - now).coerceIn(150L, 1_000L)
+            main.postDelayed({
+                if (sessionGate.isCurrent(seq)) startFollowUp(attempt + 1)
+            }, wait)
+            return
+        }
         followUpUntilMs = System.currentTimeMillis() + WakeVerify.FOLLOW_UP_WINDOW_MS
         startListening(WakeVerify.ListenReason.FOLLOW_UP)
     }
@@ -794,7 +822,7 @@ class BackgroundAssistant(
         recordingSessionId = sessionSeq
         recordingReason = reason
         tts.stop()
-        echoGuardUntil = System.currentTimeMillis() + 300L
+        echoGuardUntil = maxOf(echoGuardUntil, System.currentTimeMillis() + ECHO_GUARD_AFTER_SPEAK_MS)
         machine.force(AssistantStateMachine.State.RECORDING, "record")
         host.onMicActive(true, false)
         Diagnostics.recordMicOpen(
@@ -850,9 +878,19 @@ class BackgroundAssistant(
         }
         beep(ToneGenerator.TONE_PROP_ACK, 90)
         if (wav == null || !heardSpeech || !wavHasClearSpeech(wav)) {
-            // لا كلام واضح: إغلاق صامت بلا رد ولا إعادة استماع، ولا يُرسل
-            // ضجيج للتحويل فيختلق نصًا لم يُقل.
+            val awaitingAnswer = dialogueState != null || pendingPlan != null ||
+                pendingOpenChatContact != null
+            if (awaitingAnswer && noSpeechRetries < MAX_NO_SPEECH_RETRIES) {
+                noSpeechRetries++
+                speakThen("ما سمعتك، عيدها.") {
+                    machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "no-speech-retry")
+                    startFollowUp()
+                }
+                return
+            }
+            // لا كلام واضح: إغلاق صامت بلا رد إضافي ولا إعادة استماع
             if (wakeSource == "wake-word") Diagnostics.suspectedFalseCount++
+            if (awaitingAnswer) resetSessionContext("no-speech")
             backToWake()
             return
         }
@@ -869,14 +907,32 @@ class BackgroundAssistant(
                     if (!sessionGate.isCurrent(seq)) return@post
                     val awaitingAnswer = dialogueState != null || pendingPlan != null ||
                         pendingOpenChatContact != null
-                    if (text.isBlank() || (!awaitingAnswer && isHallucination(text)) ||
-                        LocalCommands.normalize(text).length < 2
-                    ) {
-                        // نص قصير جدًا أو هلوسة: تجاهل صامت، لا رد ولا استماع جديد
+                    val trimmed = text.trim()
+                    // أمر إنهاء صريح مثل «شكرا» يُمرَّر رغم أنها قد تكون هلوسة أثناء الانتظار
+                    val dismissDuringAwait = awaitingAnswer && isDismissPhrase(trimmed)
+                    val tooShortOrHallucination = trimmed.isBlank() ||
+                        LocalCommands.normalize(trimmed).length < 2 ||
+                        (!awaitingAnswer && isHallucination(trimmed)) ||
+                        (awaitingAnswer && !dismissDuringAwait && WakeVerify.isHallucination(trimmed))
+                    if (tooShortOrHallucination) {
+                        if (awaitingAnswer && noSpeechRetries < MAX_NO_SPEECH_RETRIES) {
+                            noSpeechRetries++
+                            speakThen("ما سمعتك، عيدها.") {
+                                machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "no-speech-retry")
+                                startFollowUp()
+                            }
+                            return@post
+                        }
                         if (wakeSource == "wake-word") Diagnostics.suspectedFalseCount++
+                        if (awaitingAnswer) resetSessionContext("no-speech")
+                        backToWake()
+                    } else if (System.currentTimeMillis() - lastSpokenAtMs < 25_000L &&
+                        CommandIsolation.isEchoOfLastSpoken(trimmed, lastSpokenText)
+                    ) {
+                        DebugLog.add(appContext, "echo", "تُجاهل صدى صوت المساعد")
                         backToWake()
                     } else {
-                        handleText(text.trim())
+                        handleText(trimmed)
                     }
                 }
             } catch (e: AiException) {
@@ -885,6 +941,8 @@ class BackgroundAssistant(
                     if (e.kind == AiException.Kind.AI_UNAVAILABLE) {
                         serverSttRetryAtMs = System.currentTimeMillis() + 60_000L
                         speakThen("الخادم ما رد الحين. ناديني من جديد بعد شوي.") { backToWake() }
+                    } else if (e.kind == AiException.Kind.NO_INTERNET) {
+                        speakThen("ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة.") { backToWake() }
                     } else {
                         speakThen(UiText.aiError(appContext, e.kind)) { backToWake() }
                     }
@@ -907,8 +965,16 @@ class BackgroundAssistant(
         if (!sessionGate.isCurrent(recordingSessionId)) return
         recordingSessionId = 0L
         recordingReason = null
+        val trimmed = text.trim()
+        if (System.currentTimeMillis() - lastSpokenAtMs < 25_000L &&
+            CommandIsolation.isEchoOfLastSpoken(trimmed, lastSpokenText)
+        ) {
+            DebugLog.add(appContext, "echo", "تُجاهل صدى صوت المساعد (system-stt)")
+            backToWake()
+            return
+        }
         machine.force(AssistantStateMachine.State.THINKING, "system-stt")
-        handleText(text.trim())
+        handleText(trimmed)
     }
     override fun onError(kind: VoiceController.ErrorKind, code: Int) {
         if (machine.state != AssistantStateMachine.State.RECORDING) return
@@ -952,6 +1018,7 @@ class BackgroundAssistant(
         afterSpeakSessionId = 0L
         speechCallbackSeq++
         noSpeechRetries = 0
+        unknownAnswerRetries = 0
         machine.force(AssistantStateMachine.State.THINKING, "queued-command")
         val token = ++queueDrainToken
         main.postDelayed({
@@ -1019,43 +1086,121 @@ class BackgroundAssistant(
             }
         }
         val normalizedAll = LocalCommands.normalize(text)
-        // إلغاء فوري قبل أي تأكيد أو حوار أو تنفيذ
-        val hasContextEarly = dialogueState != null || pendingPlan != null || pendingOpenChatContact != null
-        val cancelWords = setOf("وقف", "اوقف", "خلاص", "الغاء", "الغي", "cancel", "stop")
-        val explicitCancel = normalizedAll in setOf("الغاء", "الغي", "cancel") ||
-            LocalCommands.normalize(text).removePrefix(
-                LocalCommands.normalize(prefs.assistantName) + " "
-            ) in cancelWords
-        if (explicitCancel || (!hasContextEarly && normalizedAll in cancelWords)) {
-            cancelSession("voice-cancel")
-            speakThen("تمام، وقفت.") { backToWake() }
-            return
-        }
-        // الاسم وحده ليس أمرًا ولا يُرسل للذكاء ليختلق ردًا
-        if (normalizedAll == LocalCommands.normalize(prefs.assistantName)) {
-            backToWake()
-            return
-        }
-        // مسار الخلفية للوقت أولًا وقبل أي حوار أو تأكيد معلّق قديم:
-        // ساعة الجهاز ومنطقته لحظة السؤال محليًا دائمًا، لا ذكاء اصطناعي
-        // ولا وقت مختلق. يُجرَّد اسم المساعد من الطرفين قبل المطابقة.
         val nameNorm = LocalCommands.normalize(prefs.assistantName)
         val stripped = normalizedAll
             .removePrefix("يا $nameNorm ").removePrefix("$nameNorm ")
             .removeSuffix(" يا $nameNorm").removeSuffix(" $nameNorm").trim()
-        // تشخيص منطوق للمستخدم الكفيف: لا شاشة ولا أزرار لمعرفة الحالة
-        if (stripped in setOf("تشخيص", "حالتك", "وش حالتك", "ايش حالتك", "شنو حالتك")) {
-            val d = Diagnostics
-            speakThen(
-                d.verdict(appContext) + ". المرشحات الصامتة " + d.candidateCount +
-                    "، والمقبولة بعد تحقق " + d.acceptedCount +
-                    "، والمرفوضة بصمت " + d.silentRejectedCount +
-                    "، والتنشيط المسموع الكاذب المرشح " + d.suspectedFalseCount +
-                    ". آخر تحقق: " + d.lastVerifyReason +
-                    ". زمن المناداة لبدء التسجيل " +
-                    if (d.lastWakeToRecordMs < 0) "غير مقاس بعد" else "${d.lastWakeToRecordMs} مللي ثانية" +
-                    ". " + d.micOpenSummary() + ". " + d.sessionSummary()
-            ) { backToWake() }
+        val inMessageBody = dialogueState?.step == DialogueStep.NEED_TEXT
+
+        // تأكيد إلغاء طلب معلّق بعد عبارة «خلاص ما أبغى شي»
+        if (pendingCancelConfirm) {
+            if (isHardCancelPhrase(text) || CommandIsolation.isExplicitDismissNothing(stripped)) {
+                cancelSession("voice-dismiss-confirmed")
+                speakThen("حاضر") { backToWake() }
+                return
+            }
+            when (Confirmation.parse(stripped)) {
+                Confirmation.Answer.YES -> {
+                    cancelSession("voice-dismiss-confirmed")
+                    speakThen("حاضر") { backToWake() }
+                    return
+                }
+                Confirmation.Answer.NO -> {
+                    pendingCancelConfirm = false
+                    val resume = pendingPlan?.confirmText
+                        ?: dialogueState?.let { ConversationDialogue.tick(it, System.currentTimeMillis()).prompt }
+                    if (resume != null) {
+                        speakThen(resume) {
+                            machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "cancel-declined")
+                            startFollowUp()
+                        }
+                    } else {
+                        speakThen("تمام") { backToWake() }
+                    }
+                    return
+                }
+                Confirmation.Answer.OTHER -> {
+                    cancelSession("voice-dismiss-unclear")
+                    speakThen("حاضر") { backToWake() }
+                    return
+                }
+            }
+        }
+
+        // إلغاء مباشر صريح («الغي» / «وقف» / «توقف» / «stop» / «cancel»)
+        if (isHardCancelPhrase(text)) {
+            cancelSession("voice-hard-cancel")
+            speakThen("حاضر") { backToWake() }
+            return
+        }
+
+        // «خلاص ما أبغى شي» وأخواتها: مع سياق معلّق نسأل مرة واحدة، وبلا سياق نرد «حاضر» ونغلق فورًا
+        val explicitDismiss = !inMessageBody && CommandIsolation.isExplicitDismissNothing(stripped)
+        if (explicitDismiss) {
+            val hasOngoing = pendingAtStart || queuedCommands.isNotEmpty() ||
+                MosaediAccessibilityService.hasActiveTask()
+            if (hasOngoing) {
+                pendingCancelConfirm = true
+                speakThen("أكيد تبي ألغي؟") {
+                    machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "confirm-cancel")
+                    startFollowUp()
+                }
+            } else {
+                cancelSession("voice-dismiss")
+                speakThen("حاضر") { backToWake() }
+            }
+            return
+        }
+
+        // عبارات مجاملة قصيرة («شكرًا» / «تمام»): لا تلغي حوارًا ينتظر جوابًا!
+        if (!inMessageBody && CommandIsolation.isCourtesyOnly(stripped)) {
+            val isConfirmWord = Confirmation.parse(stripped) == Confirmation.Answer.YES
+            if (pendingAtStart) {
+                if (!isConfirmWord) {
+                    val resume = pendingPlan?.confirmText
+                        ?: dialogueState?.let { ConversationDialogue.tick(it, System.currentTimeMillis()).prompt }
+                    if (resume != null && unknownAnswerRetries < MAX_UNKNOWN_ANSWER_RETRIES) {
+                        unknownAnswerRetries++
+                        speakThen("العفو. $resume") {
+                            machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "courtesy-resume")
+                            startFollowUp()
+                        }
+                        return
+                    }
+                    cancelSession("voice-courtesy-end")
+                    speakThen("العفو") { backToWake() }
+                    return
+                }
+            } else {
+                cancelSession("voice-courtesy")
+                speakThen("العفو") { backToWake() }
+                return
+            }
+        }
+
+        // الاسم وحده ليس أمرًا ولا يُرسل للذكاء ليختلق ردًا
+        if (normalizedAll == nameNorm) {
+            backToWake()
+            return
+        }
+        // طلب إعادة آخر رد منطوق
+        if (!inMessageBody && CommandIsolation.isRepeatRequest(stripped)) {
+            val repeat = lastReplyForRepeat.ifBlank { "ما قلت شي قبل شوي." }
+            speakThen(repeat) { backToWake() }
+            return
+        }
+        // فحص «هل كل شيء يعمل؟» الصوتي الآمن (بلا تفاصيل مطورين)
+        if (!inMessageBody && CommandIsolation.isHealthCheckQuestion(stripped)) {
+            val seq = sessionSeq
+            machine.force(AssistantStateMachine.State.THINKING, "safe-diag")
+            executor.execute {
+                val report = SafeDiagnostics.runWithNetwork(appContext, prefs)
+                main.post {
+                    if (sessionGate.isCurrent(seq)) {
+                        speakThen(report.spokenSummary()) { backToWake() }
+                    }
+                }
+            }
             return
         }
         val localKind = LocalCommands.match(stripped) ?: LocalCommands.match(text)
@@ -1154,15 +1299,32 @@ class BackgroundAssistant(
                     speakThen(WhiteDialect.CANCELLED) { backToWake() }
                 }
                 Confirmation.Answer.OTHER ->
-                    speakThen("ما فهمت جوابك. " + plan.confirmText) {
-                        machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "confirm-retry")
-                        startFollowUp()
+                    if (unknownAnswerRetries < MAX_UNKNOWN_ANSWER_RETRIES) {
+                        unknownAnswerRetries++
+                        speakThen("ما فهمت جوابك. " + plan.confirmText) {
+                            machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "confirm-retry")
+                            startFollowUp()
+                        }
+                    } else {
+                        pendingPlan = null
+                        unknownAnswerRetries = 0
+                        speakThen("ما فهمت جوابك، لغيت الطلب.") { backToWake() }
                     }
             }
             return
         }
         // حوار استكمال (شخص/تطبيق/نص/تأكيد)
         dialogueState?.let { st ->
+            val unclearConfirm = (st.step == DialogueStep.CONFIRM ||
+                st.step == DialogueStep.CONFIRM_MAYBE) &&
+                Confirmation.parseDetailed(effectiveText) == Confirmation.ConfirmAnswer.UNKNOWN
+            if (unclearConfirm && unknownAnswerRetries >= MAX_UNKNOWN_ANSWER_RETRIES) {
+                dialogueState = null
+                unknownAnswerRetries = 0
+                speakThen("ما فهمت جوابك، لغيت الطلب.") { backToWake() }
+                return
+            }
+            if (unclearConfirm) unknownAnswerRetries++
             handleDialogue(ConversationDialogue.onInput(st, effectiveText, System.currentTimeMillis()))
             return
         }
@@ -1224,6 +1386,11 @@ class BackgroundAssistant(
             startAction(call)
             return
         }
+        // لا نرسل كلامًا غير واضح أو حديث خلفية طويل بلا نية/سؤال للذكاء الاصطناعي
+        if (CommandIsolation.shouldSkipAi(effectiveText)) {
+            speakThen("ما فهمت، عيد طلبك.") { backToWake() }
+            return
+        }
         // أي شيء آخر: ذكاء اصطناعي، مع إعلان تقدّم
         askAi(effectiveText)
     }
@@ -1257,7 +1424,12 @@ class BackgroundAssistant(
     }
 
     private fun handleDialogue(transition: DialogueTransition) {
+        val prevStep = dialogueState?.step
         dialogueState = transition.state
+        val newStep = transition.state?.step
+        if (newStep == DialogueStep.CONFIRM && prevStep != DialogueStep.CONFIRM) {
+            unknownAnswerRetries = 0
+        }
         when (val e = transition.effect) {
             is DialogueEffect.Ask -> speakThen(e.prompt) {
                 machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "dialogue-ask")
@@ -1412,6 +1584,7 @@ class BackgroundAssistant(
                         } else {
                             pendingPlan = plan
                             pendingPlanExpiresAt = System.currentTimeMillis() + 45_000L
+                            unknownAnswerRetries = 0
                             speakThen("فهمت طلبك. " + plan.confirmText) {
                                 machine.force(
                                     AssistantStateMachine.State.AWAITING_ANSWER, "confirm"
@@ -1469,7 +1642,12 @@ class BackgroundAssistant(
                 DebugLog.add(appContext, "ai", "kind=${e.kind} ${AiClient.lastChatDiagnostic}")
                 main.post {
                     if (sessionGate.isCurrent(seq)) {
-                        speakThen(UiText.aiError(appContext, e.kind)) { backToWake() }
+                        val msg = if (e.kind == AiException.Kind.NO_INTERNET) {
+                            "ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة."
+                        } else {
+                            UiText.aiError(appContext, e.kind)
+                        }
+                        speakThen(msg) { backToWake() }
                     }
                 }
             } catch (e: Exception) {
@@ -1493,6 +1671,9 @@ class BackgroundAssistant(
         val token = ++speechCallbackSeq
         afterSpeak = then
         afterSpeakSessionId = sessionSeq
+        lastSpokenText = text
+        lastSpokenAtMs = System.currentTimeMillis()
+        if (text.isNotBlank() && text != "ما قلت شي قبل شوي.") lastReplyForRepeat = text
         // حارس صدى بزمن النطق المقدّر لا ٣٠ ثانية ثابتة كانت تبتلع
         // المناداة التالية فتتكلم ولا يسمعها.
         echoGuardUntil = System.currentTimeMillis() +
@@ -1518,6 +1699,8 @@ class BackgroundAssistant(
         // نطق تقدم لا يمسح متابعة معلقة (سؤال/تأكيد) ولا يطلقها مبكرًا
         if (afterSpeak != null) return
         speechCallbackSeq++
+        lastSpokenText = text
+        lastSpokenAtMs = System.currentTimeMillis()
         echoGuardUntil = System.currentTimeMillis() +
             (1_500L + text.length * 160L).coerceAtMost(20_000L)
         tts.speak(text, prefs.speechRate, prefs.pitch)
@@ -1535,7 +1718,7 @@ class BackgroundAssistant(
 
     override fun onSpeakDone() {
         ttsSpeaking = false
-        echoGuardUntil = System.currentTimeMillis() + 700L
+        echoGuardUntil = System.currentTimeMillis() + ECHO_GUARD_AFTER_SPEAK_MS
         val token = speechCallbackSeq
         val next = afterSpeak
         val nextSession = afterSpeakSessionId
@@ -1565,16 +1748,61 @@ class BackgroundAssistant(
         return ContactResolver.sttHint(names)
     }
 
-    private val hallucinations = listOf(
-        "اشتركوا في القناة", "اشترك في القناة", "شكرا للمشاهدة",
-        "ترجمة نانسي قنقر", "لا تنسوا الاشتراك", "تابعونا", "موسيقى",
-        "شكرا لكم", "الى اللقاء", "اهلا وسهلا بكم", "نعم", "ايوه",
-        "حسنا", "تمام", "شكرا", "مرحبا"
-    ).map { LocalCommands.normalize(it) }
+    private val extraCommandHallucinations = setOf(
+        "نعم", "ايوه", "حسنا", "تمام", "مرحبا"
+    ).map { LocalCommands.normalize(it) }.toSet()
 
     private fun isHallucination(text: String): Boolean {
         val n = LocalCommands.normalize(text)
-        return n.isEmpty() || hallucinations.any { n == it || (it.contains(" ") && n.contains(it)) }
+        return n.isEmpty() || WakeVerify.isHallucination(text) || n in extraCommandHallucinations
+    }
+
+    private val hardCancelPhrases = setOf(
+        "الغاء", "الغي", "الغيه", "الغيها", "الغي الموضوع", "انسى", "انسى الموضوع",
+        "cancel", "stop", "وقف", "اوقف", "توقف", "ايقاف", "اطفي"
+    ).map { LocalCommands.normalize(it) }.toSet()
+
+    private fun stripAssistantFromDismiss(text: String): String {
+        val nameNorm = LocalCommands.normalize(prefs.assistantName)
+        return LocalCommands.normalize(text)
+            .removePrefix("يا $nameNorm ").removePrefix("$nameNorm ")
+            .removeSuffix(" يا $nameNorm").removeSuffix(" $nameNorm").trim()
+    }
+
+    private fun isHardCancelPhrase(text: String): Boolean {
+        val s = stripAssistantFromDismiss(text)
+        return s in hardCancelPhrases
+    }
+
+    private fun isDismissPhrase(text: String): Boolean {
+        val s = stripAssistantFromDismiss(text)
+        return s in hardCancelPhrases ||
+            CommandIsolation.isExplicitDismissNothing(s) ||
+            CommandIsolation.isCourtesyOnly(s)
+    }
+
+    /** يسأل المستخدم صوتيًا قبل تشغيل نتيجة يوتيوب قريبة لم تطابق حرفيًا. */
+    private fun onYoutubeSuggestion(title: String) {
+        if (machine.state == AssistantStateMachine.State.STOPPED) return
+        if (machine.isBusy) cancelSession("youtube-suggest-replace")
+        resetSessionContext("youtube-suggest")
+        val session = sessionGate.begin("youtube-suggest")
+        sessionSeq = session.id
+        stopWakeLoopAndWait()
+        val prompt = "لقيت $title، أشغّله؟ قل أيوه أو لا."
+        val plan = ActionExecutor.Plan(
+            ActionRequest(ActionExecutor.TYPE_PLAY_MEDIA, "", title, TargetApp.YOUTUBE.id),
+            null,
+            prompt
+        )
+        pendingPlan = plan
+        pendingPlanExpiresAt = System.currentTimeMillis() + 45_000L
+        unknownAnswerRetries = 0
+        noSpeechRetries = 0
+        speakThen(prompt) {
+            machine.force(AssistantStateMachine.State.AWAITING_ANSWER, "yt-suggest")
+            startFollowUp()
+        }
     }
 
     private fun vibrate(ms: Long) {

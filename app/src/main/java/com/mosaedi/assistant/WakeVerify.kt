@@ -117,10 +117,21 @@ object WakeVerify {
 
     data class MatchResult(val accepted: Boolean, val reason: String)
 
-    private val hallucinations = listOf(
+    private val exactHallucinations = listOf(
+        "شكرا", "شكرا لك", "شكرا لكم", "شكرا جزيلا", "موسيقى", "تابعونا"
+    ).map { LocalCommands.normalize(it) }.toSet()
+
+    private val phraseHallucinations = listOf(
         "اشتركوا في القناة", "اشترك في القناة", "شكرا للمشاهدة",
-        "لا تنسوا الاشتراك", "ترجمة نانسي قنقر", "موسيقى"
+        "لا تنسوا الاشتراك", "ترجمة نانسي قنقر", "اهلا وسهلا بكم", "الى اللقاء"
     ).map { LocalCommands.normalize(it) }
+
+    /** هل النص من هلوسات Whisper الشائعة عند الصمت أو الصوت الضعيف؟ */
+    fun isHallucination(transcript: String): Boolean {
+        val n = LocalCommands.normalize(transcript)
+        if (n.isEmpty()) return false
+        return n in exactHallucinations || phraseHallucinations.any { n == it || n.contains(it) }
+    }
 
     /** هيكل حروف ساكنة: حذف حروف المد والهاء الأخيرة. */
     fun skeleton(word: String): String {
@@ -164,6 +175,13 @@ object WakeVerify {
             full.add(n.dropLast(1) + "ي")
             truncated.add(n.dropLast(1))
         }
+        if (n.endsWith("ي") && n.length >= 5) {
+            full.add(n.dropLast(1))
+            if (n.startsWith("م") && n.length >= 6) {
+                // «مساعدي» قد يكتبها Whisper «ساعدي» عند ضعف بداية الصوت
+                truncated.add(n.drop(1))
+            }
+        }
         // صيغ لاتينية إن كتب Whisper الاسم بحروف إنجليزية
         val latin = SherpaWakeEngine.transliterate(name).lowercase()
         if (latin.length >= 3) {
@@ -181,8 +199,8 @@ object WakeVerify {
     fun matchesName(transcript: String, assistantName: String): MatchResult {
         val n = LocalCommands.normalize(transcript)
         if (n.isEmpty()) return MatchResult(false, "نص التحقق فارغ")
-        if (hallucinations.any { n == it || n.contains(it) }) {
-            return MatchResult(false, "نص التحقق هلوسة ضوضاء معروفة: «$transcript»")
+        if (isHallucination(transcript)) {
+            return MatchResult(false, "نص التحقق هلوسة صمت أو ضوضاء معروفة: «$transcript»")
         }
         val nameNorm = LocalCommands.normalize(assistantName).replace(" ", "")
         if (nameNorm.isEmpty()) return MatchResult(false, "لا اسم مسجل للمقارنة")

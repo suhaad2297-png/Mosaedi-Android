@@ -64,9 +64,17 @@ object Confirmation {
         ConfirmAnswer.AMBIGUOUS_KHALAS, ConfirmAnswer.UNKNOWN -> Answer.OTHER
     }
 
+    private fun isDirectPhoneNumber(s: String?): Boolean {
+        if (s.isNullOrBlank()) return false
+        val hasLetters = s.any { it.isLetter() }
+        val digits = s.count { it.isDigit() }
+        return !hasLetters && digits >= 7
+    }
+
     /**
-     * نص تأكيد كامل يقرأ الإجراء والاسم والتطبيق والنص/الرقم،
-     * فلا ينفّذ المستخدم على فهم ناقص.
+     * نص تأكيد مختصر يقرأ الاسم والتطبيق (ونص الرسالة فقط).
+     * لا يُنطق رقم الهاتف إطلاقًا إلا إذا طلب المستخدم رقمًا مباشرًا بلا جهة اتصال،
+     * وعندها يُنطق رقمًا رقمًا حتى لا يقرأه محرك النطق كأرقام بمليارات.
      */
     fun promptFor(
         intent: LocalIntent,
@@ -74,31 +82,29 @@ object Confirmation {
         phone: PhoneOption? = null,
         e164: String? = null
     ): String {
-        val who = contactDisplay?.takeIf { it.isNotBlank() } ?: "الشخص ده"
-        val numberPart = when {
-            e164 != null -> " على الرقم ${spokenDigits(e164)}"
-            phone != null && phone.label.isNotBlank() ->
-                " على رقم ال${phone.label} الآخرو ${spokenDigits(phone.lastDigits)}"
-            phone != null -> " على الرقم الآخرو ${spokenDigits(phone.lastDigits)}"
-            else -> ""
+        val rawWho = contactDisplay?.takeIf { it.isNotBlank() }
+        val who = when {
+            rawWho == null -> "الشخص ده"
+            isDirectPhoneNumber(rawWho) -> "الرقم ${spokenDigits(rawWho)}"
+            else -> rawWho
         }
         return when (intent) {
             is LocalIntent.Call -> {
                 val app = intent.app ?: TargetApp.PHONE
-                if (app == TargetApp.PHONE) "أدق لي $who مكالمة عادية$numberPart؟ قول أيوه للاتصال، أو لا للإلغاء."
-                else "أدق لي $who في ${app.spokenAr}$numberPart؟ قول أيوه للاتصال، أو لا للإلغاء."
+                val mode = if (intent.video) "فيديو " else ""
+                if (app == TargetApp.PHONE) "أتصل بـ $who؟ قل أيوه أو لا."
+                else "أتصل بـ $who ${mode}عبر ${app.spokenAr}؟ قل أيوه أو لا."
             }
             is LocalIntent.SendMessage -> {
                 val app = intent.app ?: TargetApp.WHATSAPP
-                val where = if (app == TargetApp.SMS) "رسالة نصية" else "في ${app.spokenAr}"
-                "أرسل لي $who $where$numberPart الرسالة دي: «${intent.text.orEmpty()}»؟ " +
-                    "قول أيوه للإرسال، أو لا للإلغاء."
+                val where = if (app == TargetApp.SMS) "رسالة نصية" else "عبر ${app.spokenAr}"
+                "أرسل لـ $who $where: «${intent.text.orEmpty()}»؟ قل أيوه أو لا."
             }
             is LocalIntent.OpenChat -> {
                 val app = intent.app ?: TargetApp.WHATSAPP
-                "أفتح محادثة $who في ${app.spokenAr}؟ قول أيوه للفتح، أو لا للإلغاء."
+                "أفتح محادثة $who عبر ${app.spokenAr}؟ قل أيوه أو لا."
             }
-            else -> "أنفّذ؟ قول أيوه أو لا."
+            else -> "أنفّذ؟ قل أيوه أو لا."
         }
     }
 
@@ -274,7 +280,10 @@ object ConversationDialogue {
     fun onInput(state: DialogueState, input: String, nowMillis: Long): DialogueTransition {
         if (isExpired(state, nowMillis)) return expired()
         val raw = input.trim()
-        if (raw.isEmpty()) return reprompt(state, nowMillis, "ما سمعتك كويس. ")
+        if (raw.isEmpty()) {
+            return if (state.attempts >= 1) cancelledByUser()
+            else reprompt(state, nowMillis, "ما سمعتك كويس. ")
+        }
         val fresh = state.copy(expiresAtMillis = nowMillis + state.config.timeoutMillis)
         val answer = Confirmation.parseDetailed(raw)
 
