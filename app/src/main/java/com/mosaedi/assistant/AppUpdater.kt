@@ -58,6 +58,7 @@ object AppUpdater {
     internal const val K_LAST_CHECK_AT = "last_check_at"
     private const val K_PENDING_VERSION = "pending_version_name"
     private const val K_PENDING_VERSION_CODE = "pending_version_code"
+    private const val K_PENDING_DECLARED_VERSION_CODE = "pending_declared_version_code"
     private const val K_PENDING_SHA256 = "pending_sha256"
     private const val K_PENDING_NOTES = "pending_notes"
     private const val K_PENDING_PATH = "pending_apk_path"
@@ -99,6 +100,7 @@ object AppUpdater {
         SIGNATURE_MISMATCH(false, "رُفض التحديث لأسباب أمنية: شهادة توقيع التحديث لا تطابق التطبيق المثبت."),
         PACKAGE_MISMATCH(false, "رُفض التحديث لأسباب أمنية: معرّف التطبيق داخل التحديث غير مطابق."),
         OLDER_VERSION_CODE(false, "رُفض التحديث: رقم رمز الإصدار (versionCode) ليس أحدث من النسخة المثبتة."),
+        VERSION_CODE_MISMATCH(false, "رُفض التحديث لأسباب أمنية: رقم الإصدار داخل ملف التحديث لا يطابق بيانات الإصدار المعتمدة."),
         INVALID_APK(false, "ملف التحديث تالف أو غير مكتمل."),
         STORAGE_ERROR(false, "تعذّر حفظ ملف التحديث على الجهاز.")
     }
@@ -135,7 +137,8 @@ object AppUpdater {
         val versionCode: Long,
         val sha256: String,
         val notes: String,
-        val apkFile: File
+        val apkFile: File,
+        val declaredVersionCode: Long? = null
     )
 
     data class ApkIdentity(
@@ -522,8 +525,13 @@ object AppUpdater {
         return if (verifySha256(actual, expected)) null else FailureKind.HASH_MISMATCH
     }
 
-    /** فحص هوية الـ APK (معرّف الحزمة، بصمة شهادة التوقيع الفعلية، وversionCode). */
-    fun validateApkIdentity(apk: ApkIdentity?, installed: ApkIdentity?): FailureKind? {
+    /** فحص هوية الـ APK (معرّف الحزمة، بصمة شهادة التوقيع الفعلية، وversionCode مع مطابقة الرقم المعلن/المحفوظ إن توفر). */
+    fun validateApkIdentity(
+        apk: ApkIdentity?,
+        installed: ApkIdentity?,
+        expectedVersionCode: Long? = null,
+        declaredVersionCode: Long? = null
+    ): FailureKind? {
         if (apk == null) return FailureKind.INVALID_APK
         if (installed == null) return FailureKind.SIGNATURE_MISMATCH
         if (apk.packageName != installed.packageName) return FailureKind.PACKAGE_MISMATCH
@@ -532,6 +540,12 @@ object AppUpdater {
         }
         if (apk.certSha256s != installed.certSha256s) return FailureKind.SIGNATURE_MISMATCH
         if (apk.versionCode <= installed.versionCode) return FailureKind.OLDER_VERSION_CODE
+        if (expectedVersionCode != null && expectedVersionCode > 0L && apk.versionCode != expectedVersionCode) {
+            return FailureKind.VERSION_CODE_MISMATCH
+        }
+        if (declaredVersionCode != null && declaredVersionCode > 0L && apk.versionCode != declaredVersionCode) {
+            return FailureKind.VERSION_CODE_MISMATCH
+        }
         return null
     }
 
@@ -668,12 +682,14 @@ object AppUpdater {
                 clearPendingUpdate(context)
                 return null
             }
+            val declaredCode = sp.getLong(K_PENDING_DECLARED_VERSION_CODE, 0L).takeIf { it > 0L }
             PendingUpdate(
                 versionName = versionName,
                 versionCode = versionCode,
                 sha256 = sha256,
                 notes = sp.getString(K_PENDING_NOTES, "") ?: "",
-                apkFile = file
+                apkFile = file,
+                declaredVersionCode = declaredCode
             )
         } catch (_: Throwable) {
             null
@@ -686,6 +702,7 @@ object AppUpdater {
             prefs(app).edit()
                 .remove(K_PENDING_VERSION)
                 .remove(K_PENDING_VERSION_CODE)
+                .remove(K_PENDING_DECLARED_VERSION_CODE)
                 .remove(K_PENDING_SHA256)
                 .remove(K_PENDING_NOTES)
                 .remove(K_PENDING_PATH)
@@ -758,14 +775,19 @@ object AppUpdater {
             override fun getPendingUpdate(currentVersionName: String, currentVersionCode: Long): PendingUpdate? =
                 this@AppUpdater.getPendingUpdate(app, currentVersionName, currentVersionCode)
             override fun savePendingUpdate(update: PendingUpdate, expectedSize: Long) {
-                prefs(app).edit()
-                    .putString(K_PENDING_VERSION, update.versionName)
-                    .putLong(K_PENDING_VERSION_CODE, update.versionCode)
-                    .putString(K_PENDING_SHA256, update.sha256)
-                    .putString(K_PENDING_NOTES, update.notes)
-                    .putString(K_PENDING_PATH, update.apkFile.absolutePath)
-                    .putLong(K_PENDING_SIZE, expectedSize)
-                    .apply()
+                prefs(app).edit().apply {
+                    putString(K_PENDING_VERSION, update.versionName)
+                    putLong(K_PENDING_VERSION_CODE, update.versionCode)
+                    if (update.declaredVersionCode != null && update.declaredVersionCode > 0L) {
+                        putLong(K_PENDING_DECLARED_VERSION_CODE, update.declaredVersionCode)
+                    } else {
+                        remove(K_PENDING_DECLARED_VERSION_CODE)
+                    }
+                    putString(K_PENDING_SHA256, update.sha256)
+                    putString(K_PENDING_NOTES, update.notes)
+                    putString(K_PENDING_PATH, update.apkFile.absolutePath)
+                    putLong(K_PENDING_SIZE, expectedSize)
+                }.apply()
             }
             override fun clearPendingUpdate() {
                 this@AppUpdater.clearPendingUpdate(app)
@@ -858,7 +880,9 @@ object AppUpdater {
                 apkFile = already.apkFile,
                 expectedSize = already.apkFile.length(),
                 expectedSha256 = requiredSha256,
-                verifier = verifier
+                verifier = verifier,
+                expectedVersionCode = already.versionCode,
+                declaredVersionCode = info.versionCode
             )
             if (recheck.first == null) {
                 store.setLastCheckAt(nowMs)
@@ -886,9 +910,17 @@ object AppUpdater {
         val integrityErr = verifyApkIntegrity(tmpFile, info.sizeBytes, requiredSha256)
         if (integrityErr != null) {
             cleanupTempFiles(updatesDir)
+            store.clearPendingUpdate()
             return CheckResult.Failed(integrityErr)
         }
-        val identityPair = verifyApkFileForInstall(tmpFile, info.sizeBytes, requiredSha256, verifier)
+        val identityPair = verifyApkFileForInstall(
+            apkFile = tmpFile,
+            expectedSize = info.sizeBytes,
+            expectedSha256 = requiredSha256,
+            verifier = verifier,
+            expectedVersionCode = info.versionCode,
+            declaredVersionCode = info.versionCode
+        )
         val securityErr = identityPair.first
         if (securityErr != null) {
             cleanupTempFiles(updatesDir)
@@ -913,7 +945,8 @@ object AppUpdater {
             versionCode = identityPair.second,
             sha256 = requiredSha256,
             notes = info.notes,
-            apkFile = finalFile
+            apkFile = finalFile,
+            declaredVersionCode = info.versionCode
         )
         store.savePendingUpdate(pending, info.sizeBytes)
         store.setLastCheckAt(nowMs)
@@ -943,13 +976,20 @@ object AppUpdater {
         apkFile: File,
         expectedSize: Long,
         expectedSha256: String?,
-        verifier: PackageVerifier
+        verifier: PackageVerifier,
+        expectedVersionCode: Long? = null,
+        declaredVersionCode: Long? = null
     ): Pair<FailureKind?, Long> {
         val integrityErr = verifyApkIntegrity(apkFile, expectedSize, expectedSha256)
         if (integrityErr != null) return integrityErr to 0L
         val installed = verifier.readInstalledIdentity()
         val archive = verifier.readArchiveIdentity(apkFile)
-        val idErr = validateApkIdentity(archive, installed)
+        val idErr = validateApkIdentity(
+            apk = archive,
+            installed = installed,
+            expectedVersionCode = expectedVersionCode,
+            declaredVersionCode = declaredVersionCode
+        )
         if (idErr != null) return idErr to 0L
         return null to (archive?.versionCode ?: 0L)
     }
@@ -1268,35 +1308,62 @@ object AppUpdater {
         }
     }
 
-    /** يعيد التحقق الكامل (SHA-256 + معرّف الحزمة + شهادة التوقيع + versionCode) مباشرة قبل التثبيت. */
+    internal fun prepareInstallOutcome(
+        pending: PendingUpdate?,
+        expectedSize: Long,
+        verifier: PackageVerifier,
+        canInstallPackages: Boolean,
+        clearPending: () -> Unit,
+        onSecurityRejected: (FailureKind) -> Unit = {},
+        launchInstaller: (PendingUpdate) -> Unit
+    ): InstallOutcome {
+        if (pending == null) return InstallOutcome.NoPendingUpdate
+        val (securityErr, _) = verifyApkFileForInstall(
+            apkFile = pending.apkFile,
+            expectedSize = expectedSize,
+            expectedSha256 = pending.sha256,
+            verifier = verifier,
+            expectedVersionCode = pending.versionCode,
+            declaredVersionCode = pending.declaredVersionCode
+        )
+        if (securityErr != null) {
+            clearPending()
+            onSecurityRejected(securityErr)
+            return InstallOutcome.Failed(securityErr)
+        }
+        if (!canInstallPackages) return InstallOutcome.NeedsPermission
+        launchInstaller(pending)
+        return InstallOutcome.Started
+    }
+
+    /** يعيد التحقق الكامل (SHA-256 + معرّف الحزمة + شهادة التوقيع + تطابق versionCode) مباشرة قبل التثبيت. */
     fun installUpdate(context: Context): InstallOutcome {
         return try {
-            val pending = getPendingUpdate(context) ?: return InstallOutcome.NoPendingUpdate
+            val pending = getPendingUpdate(context)
             val expectedSize = prefs(context).getLong(K_PENDING_SIZE, 0L)
-            val (securityErr, _) = verifyApkFileForInstall(
-                apkFile = pending.apkFile,
+            prepareInstallOutcome(
+                pending = pending,
                 expectedSize = expectedSize,
-                expectedSha256 = pending.sha256,
-                verifier = androidPackageVerifier(context)
+                verifier = androidPackageVerifier(context),
+                canInstallPackages = canRequestInstallPackages(context),
+                clearPending = { clearPendingUpdate(context) },
+                onSecurityRejected = { err ->
+                    DebugLog.add(context, "update", "رُفض التثبيت قبل فتح المثبت: $err")
+                },
+                launchInstaller = { validPending ->
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        validPending.apkFile
+                    )
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
             )
-            if (securityErr != null) {
-                clearPendingUpdate(context)
-                DebugLog.add(context, "update", "رُفض التثبيت قبل فتح المثبت: $securityErr")
-                return InstallOutcome.Failed(securityErr)
-            }
-            if (!canRequestInstallPackages(context)) return InstallOutcome.NeedsPermission
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                pending.apkFile
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            InstallOutcome.Started
         } catch (t: Throwable) {
             InstallOutcome.Failed(FailureKind.INVALID_APK, t.javaClass.simpleName)
         }
