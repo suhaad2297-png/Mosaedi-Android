@@ -6,7 +6,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.HttpURLConnection
 import java.nio.file.Files
 
 class AppUpdaterTest {
@@ -55,7 +57,7 @@ class AppUpdaterTest {
         override fun setLastCheckAt(timestampMs: Long) { lastCheckedAt = timestampMs }
         override fun getPendingUpdate(currentVersionName: String, currentVersionCode: Long): AppUpdater.PendingUpdate? {
             val p = pending ?: return null
-            if (p.versionCode <= currentVersionCode || !AppUpdater.isNewerVersion(currentVersionName, p.versionName)) {
+            if (p.versionCode <= currentVersionCode) {
                 return null
             }
             if (!AppUpdater.verifyApkFile(p.apkFile, pendingSize)) return null
@@ -496,6 +498,237 @@ class AppUpdaterTest {
             assertEquals(1, secCalls)
             assertFalse(tmp.exists())
             assertFalse(etag.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun versionCodeIsPrimaryForUpdateDetection_evenWhenVersionNameMatchesOrIsHigher() {
+        val dir = Files.createTempDirectory("mosaedi-upd-vcode").toFile()
+        try {
+            val apkBytes = makeFakeApkBytes(seed = 7)
+            val goodHash = AppUpdater.sha256Hex(apkBytes)
+            val installed = AppUpdater.ApkIdentity("com.mosaedi.assistant", 25L, setOf(certA))
+
+            // 1) ارتفاع versionCode مع بقاء versionName مطابقًا (1.0.2) -> يجب اكتشاف التحديث
+            assertTrue(AppUpdater.isReleaseNewer(25L, "1.0.2", 26L, "1.0.2"))
+            val storeHigher = MemoryStore()
+            val trHigher = FakeTransport(
+                jsonResult = AppUpdater.TextFetchResult.Ok(
+                    makeReleaseJson(
+                        tag = "v1.0.2",
+                        size = apkBytes.size.toLong(),
+                        digestField = "sha256:$goodHash",
+                        body = "تحديث أمني\\nversionCode: 26"
+                    )
+                ),
+                downloadHandler = { tmp, _, _ ->
+                    tmp.writeBytes(apkBytes)
+                    AppUpdater.DownloadOutcome(true)
+                }
+            )
+            val resHigher = AppUpdater.checkWithDeps(
+                dir, "1.0.2", 25L, force = true, nowMs = 10_000L,
+                store = storeHigher, transport = trHigher,
+                verifier = FakeVerifier(installed, AppUpdater.ApkIdentity("com.mosaedi.assistant", 26L, setOf(certA)))
+            )
+            assertTrue(resHigher is AppUpdater.CheckResult.UpdateReady)
+            assertEquals(26L, (resHigher as AppUpdater.CheckResult.UpdateReady).update.versionCode)
+            assertEquals(1, trHigher.downloadCalls)
+
+            // 2) versionCode مساوٍ للإصدار المثبت رغم ارتفاع versionName -> لا يُعامل كتحديث ولا يُنزّل
+            assertFalse(AppUpdater.isReleaseNewer(25L, "1.0.2", 25L, "1.0.9"))
+            val storeEqual = MemoryStore()
+            val trEqual = FakeTransport(
+                jsonResult = AppUpdater.TextFetchResult.Ok(
+                    makeReleaseJson(tag = "v1.0.9", body = "versionCode: 25")
+                ),
+                downloadHandler = { _, _, _ -> AppUpdater.DownloadOutcome(true) }
+            )
+            val resEqual = AppUpdater.checkWithDeps(
+                dir, "1.0.2", 25L, force = true, nowMs = 11_000L,
+                store = storeEqual, transport = trEqual,
+                verifier = FakeVerifier(installed, installed)
+            )
+            assertTrue(resEqual is AppUpdater.CheckResult.UpToDate)
+            assertEquals(0, trEqual.downloadCalls)
+
+            // 3) versionCode أقل من المثبت رغم ارتفاع versionName -> لا يُعامل كتحديث ولا يُنزّل
+            assertFalse(AppUpdater.isReleaseNewer(25L, "1.0.2", 24L, "2.0.0"))
+            val storeLower = MemoryStore()
+            val trLower = FakeTransport(
+                jsonResult = AppUpdater.TextFetchResult.Ok(
+                    makeReleaseJson(tag = "v2.0.0", body = "versionCode=24")
+                ),
+                downloadHandler = { _, _, _ -> AppUpdater.DownloadOutcome(true) }
+            )
+            val resLower = AppUpdater.checkWithDeps(
+                dir, "1.0.2", 25L, force = true, nowMs = 12_000L,
+                store = storeLower, transport = trLower,
+                verifier = FakeVerifier(installed, installed)
+            )
+            assertTrue(resLower is AppUpdater.CheckResult.UpToDate)
+            assertEquals(0, trLower.downloadCalls)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumeValidation_handlesMatchingEtagMismatchBadRangeHttp200AndHttp416() {
+        val dir = Files.createTempDirectory("mosaedi-upd-etag").toFile()
+        try {
+            val fullData = makeFakeApkBytes(seed = 3)
+            val splitAt = 20_000
+            val part1 = fullData.copyOfRange(0, splitAt)
+            val part2 = fullData.copyOfRange(splitAt, fullData.size)
+            val freshData = makeFakeApkBytes(seed = 9)
+            val tmp = File(dir, "mosaedi-update.apk.tmp")
+            val etagFile = File(dir, "mosaedi-update.apk.tmp.etag")
+
+            // 1) دوال القرار النقية
+            assertEquals(
+                AppUpdater.ResumeDecision.RESUME_APPEND,
+                AppUpdater.evaluateResumeResponse(206, 20_000L, "\"v1\"", "\"v1\"", "bytes 20000-100255/100256")
+            )
+            assertEquals(
+                AppUpdater.ResumeDecision.REJECT_AND_RESTART,
+                AppUpdater.evaluateResumeResponse(206, 20_000L, "\"v1\"", "\"v2\"", "bytes 20000-100255/100256")
+            )
+            assertEquals(
+                AppUpdater.ResumeDecision.REJECT_AND_RESTART,
+                AppUpdater.evaluateResumeResponse(206, 20_000L, "W/\"v1\"", "W/\"v1\"", "bytes 20000-100255/100256")
+            )
+            assertEquals(
+                AppUpdater.ResumeDecision.REJECT_AND_RESTART,
+                AppUpdater.evaluateResumeResponse(206, 20_000L, "\"v1\"", "\"v1\"", "bytes 100-100255/100256")
+            )
+            assertEquals(
+                AppUpdater.ResumeDecision.RESTART_FULL,
+                AppUpdater.evaluateResumeResponse(200, 20_000L, "\"v1\"", "\"v2\"", null)
+            )
+            assertNull(AppUpdater.parseContentRangeStart("bytes 500-400/1000"))
+            assertNull(AppUpdater.parseContentRangeStart("bytes 0-1000/1000"))
+
+            // 2) استكمال صحيح عند تطابق ETag وContent-Range
+            tmp.writeBytes(part1)
+            etagFile.writeText("\"v1\"")
+            val okRequests = mutableListOf<Pair<Long, String?>>()
+            val okRes = AppUpdater.downloadApkAttemptWithOpener(tmp, etagFile, fullData.size.toLong()) { rFrom, rEtag ->
+                okRequests.add(rFrom to rEtag)
+                AppUpdater.OpenedStream(
+                    code = HttpURLConnection.HTTP_PARTIAL,
+                    etag = "\"v1\"",
+                    contentRange = "bytes $splitAt-${fullData.size - 1}/${fullData.size}",
+                    stream = ByteArrayInputStream(part2)
+                )
+            }
+            assertTrue(okRes.ok)
+            assertEquals(listOf(splitAt.toLong() to "\"v1\""), okRequests)
+            assertTrue(fullData.contentEquals(tmp.readBytes()))
+
+            // 3) رفض الاستكمال عند اختلاف ETag وحذف الجزئي ثم تنزيل كامل جديد بلا Range
+            tmp.writeBytes(part1)
+            etagFile.writeText("\"old\"")
+            val mismatchRequests = mutableListOf<Pair<Long, String?>>()
+            val mismatchRes = AppUpdater.downloadApkAttemptWithOpener(tmp, etagFile, freshData.size.toLong()) { rFrom, rEtag ->
+                mismatchRequests.add(rFrom to rEtag)
+                if (rFrom > 0L) {
+                    AppUpdater.OpenedStream(
+                        code = HttpURLConnection.HTTP_PARTIAL,
+                        etag = "\"new\"",
+                        contentRange = "bytes $splitAt-${freshData.size - 1}/${freshData.size}",
+                        stream = ByteArrayInputStream(part2)
+                    )
+                } else {
+                    AppUpdater.OpenedStream(
+                        code = HttpURLConnection.HTTP_OK,
+                        etag = "\"new\"",
+                        contentRange = null,
+                        stream = ByteArrayInputStream(freshData)
+                    )
+                }
+            }
+            assertTrue(mismatchRes.ok)
+            assertEquals(listOf(splitAt.toLong() to "\"old\"", 0L to null), mismatchRequests)
+            assertTrue(freshData.contentEquals(tmp.readBytes()))
+            assertEquals("\"new\"", etagFile.readText())
+            // SHA-256 النهائية تظل إلزامية حتى لو تطابق ETag
+            assertEquals(
+                AppUpdater.FailureKind.HASH_MISMATCH,
+                AppUpdater.verifyApkIntegrity(tmp, freshData.size.toLong(), AppUpdater.sha256Hex(fullData))
+            )
+
+            // 4) رفض الاستكمال عند خطأ Content-Range ثم إعادة تنزيل كاملة آمنة
+            tmp.writeBytes(part1)
+            etagFile.writeText("\"v1\"")
+            val badRangeRequests = mutableListOf<Pair<Long, String?>>()
+            val badRangeRes = AppUpdater.downloadApkAttemptWithOpener(tmp, etagFile, freshData.size.toLong()) { rFrom, rEtag ->
+                badRangeRequests.add(rFrom to rEtag)
+                if (rFrom > 0L) {
+                    AppUpdater.OpenedStream(
+                        code = HttpURLConnection.HTTP_PARTIAL,
+                        etag = "\"v1\"",
+                        contentRange = "bytes 0-${freshData.size - 1}/${freshData.size}",
+                        stream = ByteArrayInputStream(freshData)
+                    )
+                } else {
+                    AppUpdater.OpenedStream(
+                        code = HttpURLConnection.HTTP_OK,
+                        etag = "\"v2\"",
+                        contentRange = null,
+                        stream = ByteArrayInputStream(freshData)
+                    )
+                }
+            }
+            assertTrue(badRangeRes.ok)
+            assertEquals(listOf(splitAt.toLong() to "\"v1\"", 0L to null), badRangeRequests)
+            assertTrue(freshData.contentEquals(tmp.readBytes()))
+            assertEquals("\"v2\"", etagFile.readText())
+
+            // 5) استجابة HTTP 200 بدل 206 أثناء محاولة الاستكمال: استبدال كامل بلا دمج
+            tmp.writeBytes(part1)
+            etagFile.writeText("\"v1\"")
+            val full200Res = AppUpdater.downloadApkAttemptWithOpener(tmp, etagFile, freshData.size.toLong()) { _, _ ->
+                AppUpdater.OpenedStream(
+                    code = HttpURLConnection.HTTP_OK,
+                    etag = "\"v3\"",
+                    contentRange = null,
+                    stream = ByteArrayInputStream(freshData)
+                )
+            }
+            assertTrue(full200Res.ok)
+            assertTrue(freshData.contentEquals(tmp.readBytes()))
+            assertEquals("\"v3\"", etagFile.readText())
+
+            // 6) استجابة HTTP 416 أثناء الاستكمال: حذف الملف الجزئي ثم تنزيل كامل جديد
+            tmp.writeBytes(part1)
+            etagFile.writeText("\"v1\"")
+            val r416Requests = mutableListOf<Pair<Long, String?>>()
+            val r416Res = AppUpdater.downloadApkAttemptWithOpener(tmp, etagFile, freshData.size.toLong()) { rFrom, rEtag ->
+                r416Requests.add(rFrom to rEtag)
+                if (rFrom > 0L) {
+                    AppUpdater.OpenedStream(
+                        code = 416,
+                        etag = null,
+                        contentRange = null,
+                        stream = null,
+                        failure = AppUpdater.FailureKind.DOWNLOAD_INTERRUPTED
+                    )
+                } else {
+                    AppUpdater.OpenedStream(
+                        code = HttpURLConnection.HTTP_OK,
+                        etag = "\"v4\"",
+                        contentRange = null,
+                        stream = ByteArrayInputStream(freshData)
+                    )
+                }
+            }
+            assertTrue(r416Res.ok)
+            assertEquals(listOf(splitAt.toLong() to "\"v1\"", 0L to null), r416Requests)
+            assertTrue(freshData.contentEquals(tmp.readBytes()))
+            assertEquals("\"v4\"", etagFile.readText())
         } finally {
             dir.deleteRecursively()
         }

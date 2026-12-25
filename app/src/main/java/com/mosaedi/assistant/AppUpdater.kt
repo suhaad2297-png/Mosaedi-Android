@@ -19,6 +19,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -62,6 +63,7 @@ object AppUpdater {
     private const val K_PENDING_PATH = "pending_apk_path"
     private const val K_PENDING_SIZE = "pending_size"
     private const val K_ANNOUNCED_VERSION = "announced_version_name"
+    private const val K_ANNOUNCED_VERSION_CODE = "announced_version_code"
     private const val K_ASKED_INSTALL_PERM = "asked_install_perm"
 
     private const val UPDATES_DIR = "updates"
@@ -78,6 +80,8 @@ object AppUpdater {
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     private val BODY_SHA256_REGEX =
         Regex("""(?im)(?:sha-?256|checksum)\s*[:=]\s*(?:sha256:)?\s*([0-9a-fA-F]{64})\b""")
+    private val BODY_VERSION_CODE_REGEX =
+        Regex("""(?im)(?:version[\s_-]*code|رمز\s*الإصدار)\s*[:=]\s*(\d+)\b""")
     private val CONTENT_RANGE_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
 
     private val checking = AtomicBoolean(false)
@@ -107,7 +111,23 @@ object AppUpdater {
         val notes: String,
         val digestSha256: String? = null,
         val sha256AssetUrl: String? = null,
-        val bodySha256: String? = null
+        val bodySha256: String? = null,
+        val versionCode: Long? = null
+    )
+
+    enum class ResumeDecision {
+        RESUME_APPEND,
+        RESTART_FULL,
+        REJECT_AND_RESTART
+    }
+
+    internal data class OpenedStream(
+        val code: Int,
+        val etag: String?,
+        val contentRange: String?,
+        val stream: InputStream?,
+        val failure: FailureKind? = null,
+        val close: () -> Unit = {}
     )
 
     data class PendingUpdate(
@@ -264,6 +284,59 @@ object AppUpdater {
     fun isNewerVersion(currentVersion: String, remoteTag: String): Boolean =
         parseVersionParts(remoteTag) != null && compareVersions(remoteTag, currentVersion) > 0
 
+    /** يقرأ versionCode من وصف الإصدار إن وُجد (مثال: versionCode: 26). */
+    fun parseVersionCodeFromBody(body: String?): Long? {
+        if (body.isNullOrBlank()) return null
+        val match = BODY_VERSION_CODE_REGEX.find(body) ?: return null
+        return match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    /**
+     * يحدد توفر تحديث جديد بحيث يكون versionCode هو المرجع الأساسي متى توفر في بيانات الإصدار،
+     * مع إبقاء versionName للعرض أو كبديل مؤقت للإصدارات القديمة التي لا تنشر versionCode نصيًا.
+     */
+    fun isReleaseNewer(
+        currentVersionCode: Long,
+        currentVersionName: String,
+        remoteVersionCode: Long?,
+        remoteVersionName: String
+    ): Boolean {
+        if (remoteVersionCode != null && remoteVersionCode > 0L) {
+            return remoteVersionCode > currentVersionCode
+        }
+        return isNewerVersion(currentVersionName, remoteVersionName)
+    }
+
+    /** مقارنة ETag صارمة لاستكمال النطاقات؛ تُرفض الوسوم الضعيفة (W/). */
+    fun etagsMatch(savedEtag: String?, responseEtag: String?): Boolean {
+        val a = savedEtag?.trim().orEmpty()
+        val b = responseEtag?.trim().orEmpty()
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a.startsWith("W/") || b.startsWith("W/")) return false
+        return a == b
+    }
+
+    /** يقرر كيف يتعامل التنزيل مع استجابة الخادم عند وجود ملف جزئي. */
+    fun evaluateResumeResponse(
+        httpCode: Int,
+        resumeFrom: Long,
+        savedEtag: String?,
+        responseEtag: String?,
+        contentRangeHeader: String?
+    ): ResumeDecision {
+        if (resumeFrom <= 0L) return ResumeDecision.RESTART_FULL
+        if (httpCode == HttpURLConnection.HTTP_OK) return ResumeDecision.RESTART_FULL
+        if (httpCode != HttpURLConnection.HTTP_PARTIAL) return ResumeDecision.REJECT_AND_RESTART
+        val rangeStart = parseContentRangeStart(contentRangeHeader)
+        if (rangeStart != resumeFrom) return ResumeDecision.REJECT_AND_RESTART
+        val sEtag = savedEtag?.trim()?.takeIf { it.isNotEmpty() }
+        val rEtag = responseEtag?.trim()?.takeIf { it.isNotEmpty() }
+        if (sEtag != null && rEtag != null && !etagsMatch(sEtag, rEtag)) {
+            return ResumeDecision.REJECT_AND_RESTART
+        }
+        return ResumeDecision.RESUME_APPEND
+    }
+
     /** ينظف بصمة SHA-256 ويعيد 64 محرفًا سداسيًا عشريًا بحروف صغيرة أو null. */
     fun normalizeSha256(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -358,11 +431,19 @@ object AppUpdater {
         return MessageDigest.isEqual(hexToBytes(a), hexToBytes(e))
     }
 
-    /** يحلّل ترويسة Content-Range ويعيد بداية البايت المستكمل أو null عند عدم الصلاحية. */
+    /** يحلّل ترويسة Content-Range ويعيد بداية البايت المستكمل بعد فحص الحدود، أو null عند عدم الصلاحية. */
     fun parseContentRangeStart(header: String?): Long? {
         if (header.isNullOrBlank()) return null
         val m = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
-        return m.groupValues[1].toLongOrNull()
+        val start = m.groupValues[1].toLongOrNull() ?: return null
+        val end = m.groupValues[2].toLongOrNull() ?: return null
+        if (start < 0L || end < start) return null
+        val totalRaw = m.groupValues[3]
+        if (totalRaw != "*") {
+            val total = totalRaw.toLongOrNull() ?: return null
+            if (total <= 0L || end >= total) return null
+        }
+        return start
     }
 
     /** يحلّل استجابة GitHub Releases API (/releases/latest). */
@@ -402,6 +483,7 @@ object AppUpdater {
 
             val rawBody = obj.optString("body", "")
             val bodySha256 = parseSha256FromBody(rawBody)
+            val bodyVersionCode = parseVersionCodeFromBody(rawBody)
             val notes = rawBody.trim().take(400)
             ReleaseInfo(
                 tagName = tagName,
@@ -411,7 +493,8 @@ object AppUpdater {
                 notes = notes,
                 digestSha256 = digestSha256,
                 sha256AssetUrl = sha256AssetUrl,
-                bodySha256 = bodySha256
+                bodySha256 = bodySha256,
+                versionCode = bodyVersionCode
             )
         } catch (_: Throwable) {
             null
@@ -575,7 +658,7 @@ object AppUpdater {
             val versionCode = sp.getLong(K_PENDING_VERSION_CODE, 0L)
             val sha256 = normalizeSha256(sp.getString(K_PENDING_SHA256, null))
             val path = sp.getString(K_PENDING_PATH, null) ?: return null
-            if (sha256 == null || versionCode <= currentVersionCode || !isNewerVersion(currentVersion, versionName)) {
+            if (sha256 == null || versionCode <= currentVersionCode) {
                 clearPendingUpdate(context)
                 return null
             }
@@ -618,18 +701,22 @@ object AppUpdater {
     fun shouldAnnounce(context: Context): Boolean {
         return try {
             val pending = getPendingUpdate(context) ?: return false
-            val announced = prefs(context).getString(K_ANNOUNCED_VERSION, "").orEmpty()
+            val sp = prefs(context)
+            val announcedCode = sp.getLong(K_ANNOUNCED_VERSION_CODE, 0L)
+            if (announcedCode > 0L) return pending.versionCode > announcedCode
+            val announced = sp.getString(K_ANNOUNCED_VERSION, "").orEmpty()
             announced.isEmpty() || isNewerVersion(announced, pending.versionName)
         } catch (_: Throwable) {
             false
         }
     }
 
-    fun markAnnounced(context: Context, versionName: String) {
+    fun markAnnounced(context: Context, versionName: String, versionCode: Long = 0L) {
         try {
-            prefs(context).edit()
-                .putString(K_ANNOUNCED_VERSION, normalizeVersionName(versionName))
-                .apply()
+            prefs(context).edit().apply {
+                putString(K_ANNOUNCED_VERSION, normalizeVersionName(versionName))
+                if (versionCode > 0L) putLong(K_ANNOUNCED_VERSION_CODE, versionCode)
+            }.apply()
         } catch (_: Throwable) {
         }
     }
@@ -745,7 +832,7 @@ object AppUpdater {
         val info = parseGitHubReleaseJson(jsonText)
             ?: return CheckResult.Failed(FailureKind.INVALID_RELEASE)
 
-        if (!isNewerVersion(currentVersionName, info.versionName)) {
+        if (!isReleaseNewer(currentVersionCode, currentVersionName, info.versionCode, info.versionName)) {
             store.clearPendingUpdate()
             store.setLastCheckAt(nowMs)
             return CheckResult.UpToDate(currentVersionName)
@@ -761,10 +848,12 @@ object AppUpdater {
 
         // إن كان نفس الإصدار منزّلًا بالفعل وبنفس البصمة: أعد التحقق الأمني الكامل قبل قبوله
         val already = store.getPendingUpdate(currentVersionName, currentVersionCode)
-        if (already != null &&
-            compareVersions(already.versionName, info.versionName) == 0 &&
-            verifySha256(already.sha256, requiredSha256)
-        ) {
+        val sameRelease = already != null && if (info.versionCode != null && info.versionCode > 0L) {
+            already.versionCode == info.versionCode
+        } else {
+            compareVersions(already.versionName, info.versionName) == 0
+        }
+        if (already != null && sameRelease && verifySha256(already.sha256, requiredSha256)) {
             val recheck = verifyApkFileForInstall(
                 apkFile = already.apkFile,
                 expectedSize = already.apkFile.length(),
@@ -1001,8 +1090,44 @@ object AppUpdater {
         target: File,
         etagFile: File,
         expectedSize: Long
+    ): DownloadOutcome = downloadApkAttemptWithOpener(
+        target = target,
+        etagFile = etagFile,
+        expectedSize = expectedSize,
+        allowRestartOnReject = true
+    ) { resumeFrom, expectedEtag ->
+        val (opened, err) = openGitHubHttps(
+            rawUrl = url,
+            rangeStart = resumeFrom,
+            expectedEtag = expectedEtag
+        )
+        if (opened == null) {
+            OpenedStream(
+                code = if (resumeFrom > 0L && err == FailureKind.DOWNLOAD_INTERRUPTED) 416 else 0,
+                etag = null,
+                contentRange = null,
+                stream = null,
+                failure = err ?: FailureKind.NETWORK_ERROR
+            )
+        } else {
+            OpenedStream(
+                code = opened.responseCode,
+                etag = opened.getHeaderField("ETag")?.trim()?.ifEmpty { null },
+                contentRange = opened.getHeaderField("Content-Range")?.trim()?.ifEmpty { null },
+                stream = opened.inputStream,
+                close = { try { opened.disconnect() } catch (_: Throwable) {} }
+            )
+        }
+    }
+
+    internal fun downloadApkAttemptWithOpener(
+        target: File,
+        etagFile: File,
+        expectedSize: Long,
+        allowRestartOnReject: Boolean = true,
+        openStream: (resumeFrom: Long, expectedEtag: String?) -> OpenedStream
     ): DownloadOutcome {
-        var conn: HttpURLConnection? = null
+        var opened: OpenedStream? = null
         return try {
             val savedEtag = try {
                 if (etagFile.exists()) etagFile.readText(Charsets.UTF_8).trim().ifEmpty { null } else null
@@ -1016,42 +1141,66 @@ object AppUpdater {
                 try { etagFile.delete() } catch (_: Throwable) {}
             }
 
-            val (opened, err) = openGitHubHttps(
-                rawUrl = url,
-                rangeStart = resumeFrom,
-                expectedEtag = if (resumeFrom > 0L) savedEtag else null
-            )
-            if (opened == null) {
-                // إذا أُرجع 416/خطأ استكمال نظّف الملف المؤقت حتى تبدأ المحاولة القادمة نظيفة
-                if (resumeFrom > 0L && err == FailureKind.DOWNLOAD_INTERRUPTED) {
+            opened = openStream(resumeFrom, if (resumeFrom > 0L) savedEtag else null)
+            if (opened.stream == null) {
+                val fail = opened.failure ?: FailureKind.NETWORK_ERROR
+                if (resumeFrom > 0L && (opened.code == 416 || fail == FailureKind.DOWNLOAD_INTERRUPTED)) {
+                    opened.close()
+                    opened = null
                     try { target.delete() } catch (_: Throwable) {}
                     try { etagFile.delete() } catch (_: Throwable) {}
+                    if (allowRestartOnReject) {
+                        return downloadApkAttemptWithOpener(
+                            target = target,
+                            etagFile = etagFile,
+                            expectedSize = expectedSize,
+                            allowRestartOnReject = false,
+                            openStream = openStream
+                        )
+                    }
                 }
-                return DownloadOutcome(false, err ?: FailureKind.NETWORK_ERROR)
+                return DownloadOutcome(false, fail)
             }
-            conn = opened
 
-            val code = conn.responseCode
-            val rangeStart = parseContentRangeStart(conn.getHeaderField("Content-Range"))
-            val append = code == HttpURLConnection.HTTP_PARTIAL && resumeFrom > 0L && rangeStart == resumeFrom
-            if (code == HttpURLConnection.HTTP_PARTIAL && !append) {
+            val decision = evaluateResumeResponse(
+                httpCode = opened.code,
+                resumeFrom = resumeFrom,
+                savedEtag = savedEtag,
+                responseEtag = opened.etag,
+                contentRangeHeader = opened.contentRange
+            )
+            if (decision == ResumeDecision.REJECT_AND_RESTART) {
+                opened.close()
+                opened = null
                 try { target.delete() } catch (_: Throwable) {}
                 try { etagFile.delete() } catch (_: Throwable) {}
-                return DownloadOutcome(false, FailureKind.DOWNLOAD_INTERRUPTED)
+                return if (allowRestartOnReject) {
+                    downloadApkAttemptWithOpener(
+                        target = target,
+                        etagFile = etagFile,
+                        expectedSize = expectedSize,
+                        allowRestartOnReject = false,
+                        openStream = openStream
+                    )
+                } else {
+                    DownloadOutcome(false, FailureKind.DOWNLOAD_INTERRUPTED)
+                }
             }
 
-            val responseEtag = conn.getHeaderField("ETag")?.trim()
+            val append = decision == ResumeDecision.RESUME_APPEND
             if (!append) {
                 try { target.delete() } catch (_: Throwable) {}
-                if (!responseEtag.isNullOrBlank()) {
-                    try { etagFile.writeText(responseEtag, Charsets.UTF_8) } catch (_: Throwable) {}
+                if (!opened.etag.isNullOrBlank()) {
+                    try { etagFile.writeText(opened.etag, Charsets.UTF_8) } catch (_: Throwable) {}
                 } else {
                     try { etagFile.delete() } catch (_: Throwable) {}
                 }
+            } else if (savedEtag == null && !opened.etag.isNullOrBlank()) {
+                try { etagFile.writeText(opened.etag, Charsets.UTF_8) } catch (_: Throwable) {}
             }
 
             var total = if (append) resumeFrom else 0L
-            conn.inputStream.buffered().use { input ->
+            opened.stream.buffered().use { input ->
                 FileOutputStream(target, append).buffered().use { out ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
@@ -1076,7 +1225,7 @@ object AppUpdater {
         } catch (_: Throwable) {
             DownloadOutcome(false, FailureKind.DOWNLOAD_INTERRUPTED)
         } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+            try { opened?.close?.invoke() } catch (_: Throwable) {}
         }
     }
 
