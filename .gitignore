@@ -13,3 +13,6 @@ backend/.env
 .env
 keystore.properties
 *.jks
+debug.keystore
+debug.keystore.base64
+debug-keystore-backup.bin

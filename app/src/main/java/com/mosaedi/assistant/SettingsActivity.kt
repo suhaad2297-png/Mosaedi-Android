@@ -57,6 +57,8 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
     private var developerMode = false
     private var safeCheckResult: TextView? = null
     private var updateStatusView: TextView? = null
+    private var updateRetryButton: Button? = null
+    private var updateRetryVisible = false
     private var waitingInstallPermission = false
     private var ttsReadyState: Boolean? = null
     private var ttsArabicState: Boolean? = null
@@ -467,7 +469,26 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                 minHeight = dp(52)
                 setOnClickListener { installPendingFromSettings() }
             })
+            if (pendingUpdate.notes.isNotBlank()) {
+                container.addView(Button(this).apply {
+                    text = "اقرأ ملخص التحديث"
+                    contentDescription = "اقرأ ملخص التحديث الجديد رقم ${pendingUpdate.versionName} صوتيًا"
+                    minHeight = dp(48)
+                    setOnClickListener {
+                        tts.speak(AppUpdater.notesSpeechFor(pendingUpdate), prefs.speechRate, prefs.pitch)
+                    }
+                })
+            }
         }
+        val retryBtn = Button(this).apply {
+            text = "إعادة المحاولة"
+            contentDescription = "إعادة محاولة التحقق من التحديث وتنزيله"
+            minHeight = dp(52)
+            visibility = if (updateRetryVisible) View.VISIBLE else View.GONE
+            setOnClickListener { checkForUpdatesManually() }
+        }
+        updateRetryButton = retryBtn
+        container.addView(retryBtn)
         container.addView(Button(this).apply {
             text = "تحقق من التحديث الآن"
             contentDescription = "تحقق من وجود تحديث جديد لتطبيق مساعدي الآن"
@@ -634,8 +655,10 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         }
     }
 
-    /** فحص يدوي للتحديثات مع إعلان نصي وصوتي واضح. */
+    /** فحص يدوي للتحديثات مع إعلان نصي وصوتي واضح وزر إعادة المحاولة عند أخطاء الشبكة. */
     private fun checkForUpdatesManually() {
+        updateRetryVisible = false
+        updateRetryButton?.visibility = View.GONE
         updateStatusView?.apply {
             visibility = View.VISIBLE
             text = "جارٍ التحقق من وجود تحديث…"
@@ -643,30 +666,38 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
         AppUpdater.checkAsync(this, force = true) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                val canRetry = result is AppUpdater.CheckResult.NoNetwork ||
+                    (result is AppUpdater.CheckResult.Failed && result.isRetryable)
+                updateRetryVisible = canRetry
+                updateRetryButton?.visibility = if (canRetry) View.VISIBLE else View.GONE
                 val message = when (result) {
                     is AppUpdater.CheckResult.UpdateReady ->
                         "يوجد تحديث جاهز رقم ${result.update.versionName}. اضغط ثبّت التحديث."
                     is AppUpdater.CheckResult.UpToDate ->
                         "لديك أحدث إصدار (${result.currentVersionName})."
                     is AppUpdater.CheckResult.NoNetwork ->
-                        "لا يوجد اتصال بالإنترنت حاليًا."
+                        "لا يوجد اتصال بالإنترنت حاليًا. اضغط إعادة المحاولة عند عودة الشبكة."
                     is AppUpdater.CheckResult.Skipped ->
                         "يجري التحقق الآن، انتظر قليلًا."
                     is AppUpdater.CheckResult.Failed ->
-                        "تعذّر التحقق من التحديث حاليًا. حاول لاحقًا."
+                        result.reason
                 }
                 updateStatusView?.apply {
                     visibility = View.VISIBLE
                     text = message
                 }
                 tts.speak(message, prefs.speechRate, prefs.pitch)
-                if (result is AppUpdater.CheckResult.UpdateReady) refreshWizard()
+                if (result is AppUpdater.CheckResult.UpdateReady ||
+                    (result is AppUpdater.CheckResult.Failed && !result.isRetryable)
+                ) {
+                    refreshWizard()
+                }
             }
         }
     }
 
     private fun installPendingFromSettings() {
-        when (AppUpdater.installUpdate(this)) {
+        when (val outcome = AppUpdater.installUpdate(this)) {
             is AppUpdater.InstallOutcome.Started -> { /* فُتحت نافذة النظام */ }
             is AppUpdater.InstallOutcome.NeedsPermission -> {
                 tts.speak(AppUpdater.PERMISSION_GUIDANCE, prefs.speechRate, prefs.pitch)
@@ -680,9 +711,13 @@ class SettingsActivity : AppCompatActivity(), TtsController.Listener, WavRecorde
                 refreshWizard()
             }
             is AppUpdater.InstallOutcome.Failed -> {
-                val msg = "تعذّر فتح التثبيت الآن. حاول مرة ثانية."
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                tts.speak(msg, prefs.speechRate, prefs.pitch)
+                updateStatusView?.apply {
+                    visibility = View.VISIBLE
+                    text = outcome.reason
+                }
+                Toast.makeText(this, outcome.reason, Toast.LENGTH_LONG).show()
+                tts.speak(outcome.reason, prefs.speechRate, prefs.pitch)
+                refreshWizard()
             }
         }
     }

@@ -92,6 +92,7 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     private var pendingUpdateConfirm = false
     private var waitingInstallPermission = false
     private var installUpdateButton: Button? = null
+    private var readUpdateNotesButton: Button? = null
     private var unknownAnswerRetries = 0
     @Volatile private var lastSpokenText = ""
     @Volatile private var lastSpokenAtMs = 0L
@@ -565,8 +566,19 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
         }
 
-        // تأكيد تثبيت تحديث جاهز بعد الإعلان الصوتي
+        // تأكيد تثبيت تحديث جاهز بعد الإعلان الصوتي (مع دعم قراءة ملخص التحديث)
         if (pendingUpdateConfirm) {
+            if (AppUpdater.isNotesRequest(stripped)) {
+                val pending = AppUpdater.getPendingUpdate(this)
+                if (pending != null) {
+                    listenAfterSpeak = prefs.speakReplies
+                    localExchange(
+                        clean,
+                        AppUpdater.notesSpeechFor(pending) + " قل نعم لتثبيت التحديث أو لا لاحقًا."
+                    )
+                    return
+                }
+            }
             pendingUpdateConfirm = false
             when (Confirmation.parse(stripped)) {
                 Confirmation.Answer.YES -> {
@@ -1020,13 +1032,17 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
 
     private fun onAiFailure(kind: AiException.Kind) {
         DebugLog.add(this, "خطأ", "ai/stt kind=$kind ${AiClient.lastChatDiagnostic}")
-        val message = if (kind == AiException.Kind.NO_INTERNET) {
-            "ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة."
-        } else {
-            UiText.aiError(this, kind)
+        val message = when (kind) {
+            AiException.Kind.NO_INTERNET ->
+                "ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة."
+            AiException.Kind.RATE_LIMITED ->
+                "${UiText.aiError(this, kind)} الأوامر المحلية مثل الساعة والبطارية والاتصال وفتح التطبيقات شغالة."
+            else -> UiText.aiError(this, kind)
         }
         if (kind == AiException.Kind.NOT_CONFIGURED || kind == AiException.Kind.UNAUTHORIZED) {
             showError(message, getString(R.string.open_settings)) { startActivity(Intent(this, SettingsActivity::class.java)) }
+        } else if (kind == AiException.Kind.RATE_LIMITED && adapter.itemCount == 0) {
+            showError(message)
         } else {
             showError(message, getString(R.string.retry)) { retryLast() }
         }
@@ -1065,13 +1081,14 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
         if (shouldListen) requestListening()
     }
 
-    /** يعرض زر «ثبّت التحديث» كبيرًا ومتوافقًا مع TalkBack ويعلن مرة واحدة فقط عند الفراغ. */
+    /** يعرض زر «ثبّت التحديث» وملخصه متوافقَين مع TalkBack ويعلن رقم الإصدار مرة واحدة عند الفراغ. */
     private fun refreshUpdateUi(announceIfReady: Boolean) {
         try {
             val pending = AppUpdater.getPendingUpdate(this)
             val container = root as? LinearLayout
             if (pending == null) {
                 installUpdateButton?.visibility = View.GONE
+                readUpdateNotesButton?.visibility = View.GONE
                 return
             }
             if (installUpdateButton == null && container != null) {
@@ -1086,14 +1103,39 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                     ).apply { setMargins(margin, 0, margin, margin / 2) }
                     setOnClickListener { triggerUpdateInstall() }
                 }
+                val notesBtn = Button(this).apply {
+                    minHeight = (48 * density).toInt()
+                    textSize = 15f
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(margin, 0, margin, margin / 2) }
+                    setOnClickListener {
+                        val current = AppUpdater.getPendingUpdate(this@MainActivity)
+                        if (current != null) {
+                            localAnnounce(AppUpdater.notesSpeechFor(current))
+                        }
+                    }
+                }
                 val insertAt = (container.indexOfChild(statusBar) + 1).coerceIn(0, container.childCount)
                 container.addView(btn, insertAt)
+                container.addView(notesBtn, (insertAt + 1).coerceIn(0, container.childCount))
                 installUpdateButton = btn
+                readUpdateNotesButton = notesBtn
             }
             installUpdateButton?.apply {
                 text = "ثبّت التحديث ${pending.versionName}"
                 contentDescription = "ثبّت التحديث الجديد رقم ${pending.versionName} لتطبيق مساعدي"
                 visibility = View.VISIBLE
+            }
+            readUpdateNotesButton?.apply {
+                if (pending.notes.isNotBlank()) {
+                    text = "اقرأ ملخص التحديث ${pending.versionName}"
+                    contentDescription = "اقرأ ملخص التحديث الجديد رقم ${pending.versionName} صوتيًا"
+                    visibility = View.VISIBLE
+                } else {
+                    visibility = View.GONE
+                }
             }
             val busy = state != AssistantState.IDLE ||
                 Net.isInCall(this) ||
@@ -1109,16 +1151,16 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
                 AppUpdater.markAnnounced(this, pending.versionName)
                 pendingUpdateConfirm = true
                 listenAfterSpeak = prefs.speakReplies
-                localAnnounce(AppUpdater.ANNOUNCEMENT_TEXT)
+                localAnnounce(AppUpdater.announcementFor(pending))
             }
         } catch (_: Throwable) {
         }
     }
 
     private fun triggerUpdateInstall() {
-        when (AppUpdater.installUpdate(this)) {
+        when (val outcome = AppUpdater.installUpdate(this)) {
             is AppUpdater.InstallOutcome.Started -> {
-                DebugLog.add(this, "update", "فُتحت نافذة تثبيت التحديث")
+                DebugLog.add(this, "update", "فُتحت نافذة تثبيت التحديث بعد التحقق الأمني")
             }
             is AppUpdater.InstallOutcome.NeedsPermission -> {
                 localAnnounce(AppUpdater.PERMISSION_GUIDANCE)
@@ -1137,9 +1179,12 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             }
             is AppUpdater.InstallOutcome.NoPendingUpdate -> {
                 installUpdateButton?.visibility = View.GONE
+                readUpdateNotesButton?.visibility = View.GONE
             }
             is AppUpdater.InstallOutcome.Failed -> {
-                localAnnounce("تعذر فتح التثبيت الآن. جرّب من الإعدادات لاحقًا.")
+                installUpdateButton?.visibility = View.GONE
+                readUpdateNotesButton?.visibility = View.GONE
+                localAnnounce(outcome.reason)
             }
         }
     }
@@ -1188,7 +1233,10 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
     }
 
     private fun shouldUseServerStt(): Boolean =
-        serverSttOk && AiClient.normalizeBaseUrl(prefs.backendUrl) != null && Net.isOnline(this)
+        serverSttOk &&
+            AiClient.rateLimitRemainingSec() == 0L &&
+            AiClient.normalizeBaseUrl(prefs.backendUrl) != null &&
+            Net.isOnline(this)
 
     private fun beginListening() {
         listenAfterSpeak = false
@@ -1288,6 +1336,18 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             // الخادم بلا مفتاح تحويل الكلام: ارجع إلى تعرف النظام
             serverSttOk = false
             showError(getString(R.string.err_stt_unavailable))
+            return
+        }
+        if (kind == AiException.Kind.RATE_LIMITED && voice.isAvailable() && !Net.isInCall(this)) {
+            DebugLog.add(this, "stt", "حد الطلبات مؤقتًا؛ انتقال لتعرف الكلام على الجهاز")
+            setMicForeground(true)
+            setState(AssistantState.LISTENING)
+            voice.start()
+            Snackbar.make(
+                root,
+                "خادم الصوت مشغول مؤقتًا؛ انتقلت للتعرف على الكلام في الجهاز.",
+                Snackbar.LENGTH_LONG
+            ).show()
             return
         }
         onAiFailure(kind)

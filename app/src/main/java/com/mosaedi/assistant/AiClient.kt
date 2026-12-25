@@ -205,6 +205,10 @@ object AiClient {
 
     fun chatResult(baseUrl: String, token: String, history: List<Pair<String, String>>, assistantName: String = "", deviceId: String = ""): ChatResult {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
+        if (rateLimitRemainingSec() > 0L) {
+            lastChatDiagnostic = "chat skipped cooldown remaining=${rateLimitRemainingSec()}s"
+            throw AiException(AiException.Kind.RATE_LIMITED, "cooldown")
+        }
         val bodies = listOf(buildChatBody(history, assistantName), buildChatBody(minimalHistory(history), assistantName))
         var attempt = 0
         while (true) {
@@ -237,6 +241,10 @@ object AiClient {
         purpose: String = ""
     ): String {
         val base = normalizeBaseUrl(baseUrl) ?: throw AiException(AiException.Kind.NOT_CONFIGURED, "backend url missing")
+        val isWake = purpose.trim().equals("wake", ignoreCase = true)
+        if (if (isWake) isWakeRateLimited() else rateLimitRemainingSec() > 0L) {
+            throw AiException(AiException.Kind.RATE_LIMITED, "cooldown")
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$base/v1/transcribe").openConnection() as HttpURLConnection).apply {
@@ -257,7 +265,7 @@ object AiClient {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code == 429) {
-                recordRateLimit(conn.getHeaderField("Retry-After"), isWake = purpose.trim().equals("wake", ignoreCase = true))
+                recordRateLimit(conn.getHeaderField("Retry-After"), isWake = isWake)
                 throw statusError(code, serverErrorName(text))
             }
             if (code !in 200..299) throw statusError(code, serverErrorName(text))

@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -122,3 +123,61 @@ val copyDebugApk by tasks.registering {
 tasks.matching { it.name == "assembleDebug" }.configureEach {
     finalizedBy(copyDebugApk)
 }
+
+// مهام مساعدة لنشر التحديثات بأمان (لا تغيّر إعدادات التوقيع ولا applicationId ولا رقم الإصدار).
+tasks.register("verifyVersionBump") {
+    group = "verification"
+    description = "يتحقق من صحة APP_VERSION_CODE وAPP_VERSION_NAME ومن زيادتهما مقارنة بـ -PprevVersionCode=<n>"
+    doLast {
+        if (APP_VERSION_CODE <= 0) {
+            throw GradleException("APP_VERSION_CODE must be > 0 (got $APP_VERSION_CODE)")
+        }
+        val semver = Regex("^\\d+\\.\\d+\\.\\d+$")
+        if (!semver.matches(APP_VERSION_NAME)) {
+            throw GradleException("APP_VERSION_NAME must match X.Y.Z (got $APP_VERSION_NAME)")
+        }
+        val prevRaw = project.findProperty("prevVersionCode") as String?
+        if (!prevRaw.isNullOrBlank()) {
+            val prev = prevRaw.trim().toIntOrNull()
+                ?: throw GradleException("Invalid -PprevVersionCode value: $prevRaw")
+            if (APP_VERSION_CODE <= prev) {
+                throw GradleException(
+                    "APP_VERSION_CODE ($APP_VERSION_CODE) must be greater than previous versionCode ($prev) before publishing a release."
+                )
+            }
+        }
+        logger.lifecycle("Version check OK: versionName=$APP_VERSION_NAME versionCode=$APP_VERSION_CODE")
+    }
+}
+
+tasks.register("printApkSha256") {
+    group = "help"
+    description = "يطبع بصمة SHA-256 وحجم ملفات APK المبنية لإرفاقها في mosaedi.apk.sha256"
+    doLast {
+        val candidates = listOf(
+            layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile,
+            layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile,
+            rootProject.layout.projectDirectory.file("mosaedi-debug.apk").asFile
+        )
+        val existing = candidates.filter { it.exists() && it.isFile }
+        if (existing.isEmpty()) {
+            logger.lifecycle("No built APK files found.")
+            return@doLast
+        }
+        existing.forEach { apk ->
+            val md = MessageDigest.getInstance("SHA-256")
+            apk.inputStream().buffered().use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val hex = md.digest().joinToString("") { "%02x".format(it) }
+            logger.lifecycle("${apk.name}: size=${apk.length()} sha256=$hex")
+            logger.lifecycle("mosaedi.apk.sha256 line: $hex  mosaedi.apk")
+        }
+    }
+}
+

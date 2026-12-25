@@ -178,4 +178,33 @@ class AiClientTest {
         assertEquals(0L, AiClient.rateLimitRemainingSec(t0))
     }
 
+    @Test fun shortCircuitsLocallyDuringActiveCooldown() {
+        AiClient.resetRateLimitsForTest()
+        try {
+            AiClient.recordRateLimit("60", isWake = false)
+            val chatErr = assertThrows(AiException::class.java) {
+                AiClient.chatResult("https://127.0.0.1:1", "", listOf("user" to "مرحبا"))
+            }
+            assertEquals(AiException.Kind.RATE_LIMITED, chatErr.kind)
+            assertEquals("cooldown", chatErr.message)
+
+            val sttErr = assertThrows(AiException::class.java) {
+                AiClient.transcribe("https://127.0.0.1:1", "", ByteArray(16))
+            }
+            assertEquals(AiException.Kind.RATE_LIMITED, sttErr.kind)
+            assertEquals("cooldown", sttErr.message)
+
+            // Wake-only cooldown blocks wake transcribe without blocking global chat
+            AiClient.resetRateLimitsForTest()
+            AiClient.recordRateLimit("60", isWake = true)
+            val wakeErr = assertThrows(AiException::class.java) {
+                AiClient.transcribe("https://127.0.0.1:1", "", ByteArray(16), purpose = "wake")
+            }
+            assertEquals(AiException.Kind.RATE_LIMITED, wakeErr.kind)
+            assertEquals("cooldown", wakeErr.message)
+        } finally {
+            AiClient.resetRateLimitsForTest()
+        }
+    }
+
 }

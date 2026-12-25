@@ -866,6 +866,7 @@ class BackgroundAssistant(
 
     private fun shouldUseServerStt(): Boolean =
         System.currentTimeMillis() >= serverSttRetryAtMs &&
+            AiClient.rateLimitRemainingSec() == 0L &&
             AiClient.normalizeBaseUrl(prefs.backendUrl) != null && Net.isOnline(appContext)
 
     override fun onRecordingStarted() {
@@ -956,6 +957,14 @@ class BackgroundAssistant(
                     if (e.kind == AiException.Kind.AI_UNAVAILABLE) {
                         serverSttRetryAtMs = System.currentTimeMillis() + 60_000L
                         speakThen("الخادم ما رد الحين. ناديني من جديد بعد شوي.") { backToWake() }
+                    } else if (e.kind == AiException.Kind.RATE_LIMITED) {
+                        serverSttRetryAtMs = maxOf(serverSttRetryAtMs, AiClient.rateLimitUntilMs)
+                        val msg = if (voice.isAvailable()) {
+                            "خادم الصوت وصل لحد الطلبات مؤقتًا، بأستخدم تعرف الجهاز في المرة الجاية. الأوامر المحلية شغالة."
+                        } else {
+                            "${UiText.aiError(appContext, e.kind)} الأوامر المحلية شغالة."
+                        }
+                        speakThen(msg) { backToWake() }
                     } else if (e.kind == AiException.Kind.NO_INTERNET) {
                         speakThen("ما في إنترنت الحين، بس الأوامر المحلية مثل الاتصال والساعة والبطارية وفتح التطبيقات شغالة.") { backToWake() }
                     } else {
