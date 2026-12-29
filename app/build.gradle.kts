@@ -29,10 +29,11 @@ android {
         versionCode = APP_VERSION_CODE
         versionName = APP_VERSION_NAME
 
-        // عنوان الخادم الخلفي الافتراضي (ليس سرًا). مرّره عند البناء:
-        //   gradle assembleDebug -PmosaediBackendUrl=https://your-server.example.com
-        // ويمكن تغييره لاحقًا من شاشة الإعدادات داخل التطبيق.
-        val backendUrl = (project.findProperty("mosaediBackendUrl") as String?) ?: ""
+        // عنوان الخادم الخلفي الافتراضي؛ يمكن تجاوزه وقت البناء أو من الإعدادات.
+        val backendUrl = (project.findProperty("mosaediBackendUrl") as String?)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "https://mosaedi-backend.onrender.com"
         buildConfigField("String", "DEFAULT_BACKEND_URL", "\"$backendUrl\"")
     }
 
@@ -180,4 +181,3 @@ tasks.register("printApkSha256") {
         }
     }
 }
-
