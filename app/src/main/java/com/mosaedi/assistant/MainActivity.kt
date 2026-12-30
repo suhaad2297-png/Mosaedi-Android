@@ -1259,8 +1259,11 @@ class MainActivity : AppCompatActivity(), VoiceController.Callback, TtsControlle
             return
         }
         if (voice.isAvailable()) {
-            voice.start()
+            // حدّث الواجهة قبل بدء المحرك؛ بعض خدمات التعرف ترسل onError
+            // بشكل متزامن من startListening، ولا ينبغي أن نمحو الخطأ بعدها
+            // بإعادة الحالة إلى LISTENING.
             setState(AssistantState.LISTENING)
+            voice.start()
             return
         }
         try {
